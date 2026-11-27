@@ -515,6 +515,8 @@ class MadplanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             cookbook_data = await async_get_cookbook(self.hass)
             kogebog_opskrifter = cookbook_data.get("opskrifter", [])
         except Exception as cb_err:
+            _LOGGER.debug("Kunne ikke hente kogebog: %s", cb_err)
+
         # Beregn forberedende reminders for dagens ret (tø op, frys ned, delindkøb)
         dagens_reminder: str | None = None
         if dagens_opskrift and dagens_opskrift.get("reminder"):
