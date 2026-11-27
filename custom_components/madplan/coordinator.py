@@ -29,6 +29,8 @@ from .const import (
     DEFAULT_UPDATE_TIME,
     DOMAIN,
 )
+from .cookbook import async_get_cookbook
+from .recipes import async_get_stored_recipes, get_todays_recipe_from_data
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -495,10 +497,44 @@ class MadplanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as store_err:
             _LOGGER.warning("Fejl ved gemning af persistent madhistorik: %s", store_err)
 
+        # Hent gemte opskrifter for ugen (hvis ChatGPT/brugeren har gemt dem)
+        ugens_opskrifter: list[dict[str, Any]] = []
+        dagens_opskrift: dict[str, Any] | None = None
+        try:
+            recipes_data = await async_get_stored_recipes(self.hass)
+            ugens_opskrifter = recipes_data.get("current_week", {}).get("opskrifter", [])
+            dagens_opskrift = get_todays_recipe_from_data(
+                recipes_data, today_dt=now, dish_name_hint=dagens_ret
+            )
+        except Exception as r_err:
+            _LOGGER.debug("Kunne ikke hente gemte opskrifter: %s", r_err)
+
+        # Hent familiens opskriftsbog / kogebog
+        kogebog_opskrifter: list[dict[str, Any]] = []
+        try:
+            cookbook_data = await async_get_cookbook(self.hass)
+            kogebog_opskrifter = cookbook_data.get("opskrifter", [])
+        except Exception as cb_err:
+        # Beregn forberedende reminders for dagens ret (tø op, frys ned, delindkøb)
+        dagens_reminder: str | None = None
+        if dagens_opskrift and dagens_opskrift.get("reminder"):
+            dagens_reminder = str(dagens_opskrift.get("reminder"))
+        elif dagens_note and any(k in dagens_note.lower() for k in ["tø op", "optø", "frys", "delindkøb", "supplering"]):
+            dagens_reminder = dagens_note
+        elif dagens_opskrift and any(
+            any(w in str(item).lower() for w in ["frossen", "frost", "fryser", "tø op", "optø"])
+            for item in dagens_opskrift.get("find_frem", []) + dagens_opskrift.get("ingredienser", [])
+        ):
+            dagens_reminder = f"Husk at tage kød/frostvarer op af fryseren til {dagens_ret} i dag"
+
         return {
             "dagens_ret": dagens_ret,
             "dagens_kok": dagens_kok,
             "dagens_note": dagens_note,
+            "dagens_reminder": dagens_reminder,
+            "dagens_opskrift": dagens_opskrift,
+            "ugens_opskrifter": ugens_opskrifter,
+            "kogebog": kogebog_opskrifter,
             "ugens_madplan": ugens_madplan or [],
             "naeste_uges_madplan": naeste_uges_madplan,
             "naeste_uge_nummer": next_week,

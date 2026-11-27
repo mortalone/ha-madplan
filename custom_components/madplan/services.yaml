@@ -1,0 +1,151 @@
+update:
+  name: Opdater madplan
+  description: Tvinger en genindlæsning af madplanen og kalendere.
+
+gem_opskrifter:
+  name: Gem ugens opskrifter
+  description: Gemmer ugens opskrifter med de præcise ingredienser, find-frem liste og tidsplan persistent i Home Assistant.
+  fields:
+    opskrifter:
+      name: Opskrifter
+      description: Liste over ugens opskrifter (hver med dag, ret, kok, personer, ingredienser, find_frem, guide).
+      required: true
+      selector:
+        object:
+    uge:
+      name: Ugenummer
+      description: Ugenummer (standard: den aktuelle uge).
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 53
+    aar:
+      name: Årstal
+      description: Årstal (standard: det aktuelle år).
+      required: false
+      selector:
+        number:
+          min: 2025
+          max: 2035
+
+gem_i_kogebog:
+  name: Gem i opskriftsbog
+  description: Gemmer eller opdaterer en opskrift i familiens permanente opskriftsbog / kogebog (fra TikTok, video, link eller foto).
+  fields:
+    titel:
+      name: Titel
+      description: Rettens navn
+      required: true
+      example: Crockpot Marry Me Chicken Sandwiches
+      selector:
+        text:
+    kategori:
+      name: Kategori
+      description: F.eks. Kylling, Okse, Pasta, Hurtig mad, Simremad
+      required: false
+      selector:
+        text:
+    kilde:
+      name: Kilde
+      description: Oprindelig kilde, f.eks. TikTok / Instagram Reel
+      required: false
+      selector:
+        text:
+    kilde_url:
+      name: Kilde URL
+      description: Link til video eller opskrift hvis tilgængelig
+      required: false
+      selector:
+        text:
+    kok:
+      name: Kok
+      description: Typisk kok (Jacob / Lotte)
+      required: false
+      selector:
+        text:
+    personer:
+      name: Personer
+      description: Antal personer opskriften er dimensioneret til (standard 5)
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 12
+    tid_minutter:
+      name: Tid i minutter
+      description: Forventet tilberedningstid
+      required: false
+      selector:
+        number:
+          min: 5
+          max: 300
+    ingredienser:
+      name: Ingredienser
+      description: Liste over danske råvarer tilpasset supermarked
+      required: false
+      selector:
+        object:
+    find_frem:
+      name: Find frem
+      description: Ting der skal findes frem på bordet inden start
+      required: false
+      selector:
+        object:
+    guide:
+      name: Guide
+      description: Trin-for-trin guide
+      required: false
+      selector:
+        object:
+    noter:
+      name: Noter
+      description: Kommentarer eller erfaringer
+      required: false
+      selector:
+        text:
+    rating:
+      name: Stjerner
+      description: Bedømmelse 1-5 stjerner
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 5
+
+rate_opskrift:
+  name: Bedøm opskrift i kogebog
+  description: Giver en opskrift 1-5 stjerner og tilføjer eventuelle noter om smag og erfaring.
+  fields:
+    titel:
+      name: Titel eller ID
+      description: Titel eller ID på opskriften der skal bedømmes
+      required: true
+      example: Marry Me Chicken
+      selector:
+        text:
+    rating:
+      name: Stjerner
+      description: 1-5 stjerner
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 5
+    noter:
+      name: Noter / Anmeldelse
+      description: F.eks. "Ungerne elskede den! Lidt mindre chili næste gang."
+      required: false
+      selector:
+        text:
+
+slet_fra_kogebog:
+  name: Slet fra opskriftsbog
+  description: Fjerner en opskrift permanent fra familiens opskriftsbog.
+  fields:
+    titel:
+      name: Titel eller ID
+      description: Titel eller ID på opskriften der skal slettes
+      required: true
+      selector:
+        text:

@@ -22,7 +22,10 @@ async def async_setup_entry(
 ) -> None:
     """Set up Madplan sensor from config entry."""
     coordinator: MadplanCoordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([MadplanDishSensor(coordinator, entry)])
+    async_add_entities([
+        MadplanDishSensor(coordinator, entry),
+        MadplanCookbookSensor(coordinator, entry),
+    ])
 
 
 class MadplanDishSensor(CoordinatorEntity[MadplanCoordinator], SensorEntity):
@@ -62,12 +65,66 @@ class MadplanDishSensor(CoordinatorEntity[MadplanCoordinator], SensorEntity):
             "dato": self.coordinator.data.get("dato"),
             "dagens_kok": self.coordinator.data.get("dagens_kok"),
             "dagens_note": self.coordinator.data.get("dagens_note"),
+            "dagens_reminder": self.coordinator.data.get("dagens_reminder"),
+            "dagens_opskrift": self.coordinator.data.get("dagens_opskrift"),
+            "ugens_opskrifter": self.coordinator.data.get("ugens_opskrifter", []),
             "ugens_madplan": self.coordinator.data.get("ugens_madplan"),
             "naeste_uges_madplan": self.coordinator.data.get("naeste_uges_madplan"),
             "naeste_uge_nummer": self.coordinator.data.get("naeste_uge_nummer"),
             "sidst_opdateret": self.coordinator.data.get("sidst_opdateret"),
             "google_doc_url": self.coordinator.data.get("google_doc_url"),
-            "preview": self.coordinator.data.get("raw_text_preview"),
-            "persistent_history": self.coordinator.data.get("persistent_history", {}),
+            "preview": (self.coordinator.data.get("raw_text_preview") or "")[:200],
+        }
+
+
+class MadplanCookbookSensor(CoordinatorEntity[MadplanCoordinator], SensorEntity):
+    """Sensor showing family cookbook stats and recipe catalog."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "kogebog"
+    _attr_icon = "mdi:book-open-page-variant"
+
+    def __init__(self, coordinator: MadplanCoordinator, entry: ConfigEntry) -> None:
+        """Initialize cookbook sensor."""
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry.entry_id}_kogebog"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=NAME,
+            manufacturer="Familien Hansen",
+            model="Google Docs AI Parser",
+            entry_type=DeviceEntryType.SERVICE,
+        )
+
+    @property
+    def native_value(self) -> int:
+        """Return count of recipes in cookbook."""
+        if not self.coordinator.data:
+            return 0
+        kogebog = self.coordinator.data.get("kogebog", [])
+        return len(kogebog)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return full recipe catalog and statistics."""
+        if not self.coordinator.data:
+            return {}
+        kogebog = self.coordinator.data.get("kogebog", [])
+        skal_proeves = [r for r in kogebog if r.get("status") == "skal_proeves"]
+        afproevede = [r for r in kogebog if r.get("status") == "afproevet"]
+        top_favoritter = [
+            r for r in afproevede if (r.get("rating") or 0) >= 4
+        ]
+        kategorier = sorted(list({r.get("kategori", "Hverdagsmad") for r in kogebog if r.get("kategori")}))
+
+        return {
+            "opskrifter": kogebog,
+            "antal_opskrifter": len(kogebog),
+            "antal_skal_proeves": len(skal_proeves),
+            "antal_afproevede": len(afproevede),
+            "top_favoritter": top_favoritter,
+            "kategorier": kategorier,
+            "nye_opskrifter_forslag": [r.get("titel") for r in skal_proeves],
+            "sidst_opdateret": self.coordinator.data.get("sidst_opdateret"),
         }
 

@@ -9,6 +9,10 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant
 
+from .const import DOMAIN
+from .cookbook import async_get_cookbook
+from .recipes import async_get_stored_recipes, get_todays_recipe_from_data
+
 _LOGGER = logging.getLogger(__name__)
 
 _CACHED_BRIEFING: dict[str, Any] | None = None
@@ -204,6 +208,13 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
         "inspiration_google_doc": "Hent gerne inspiration i alle de retter, der er skrevet i Google Docs dokumentet gennem årene (familiens gennemprøvede livretter).",
         "nye_spaendende_retter": "Foreslå også meget gerne nye, spændende retter udefra, som er varierede og passer til familiens smag, sæson og køkkenniveau.",
         "ingen_gentagelser_paa_ugen": "Ingen to ens retter på en uge, MEDMINDRE der planlægges store portioner, som kan spises dagen efter eller forskudt med en dag imellem (f.eks. til dage hvor ungerne er alene hjemme).",
+        "holdbarhed_og_koedsekvens": (
+            "INTELLIGENT KØD- OG HOLDBARHEDSRÆKKEFØLGE: Fersk kød med kort holdbarhed (hakket oksekød, hakket svinekød, fersk kylling, fersk fisk og sart grønt) SKAL som udgangspunkt placeres på ugens første dage (f.eks. man-tirs-ons efter indkøb). "
+            "Retter mod slutningen af ugen (tors-søn) skal som standard baseres på råvarer med lang holdbarhed (røget/saltet kød som pølser/bacon, simremad, æggekage, tærte, dåse/tørvarer, frostvarer) eller restedage. "
+            "HYBRID OVERRULE: Hvis familien ønsker fersk kød/fisk torsdag-søndag, skal assistenten acceptere det, men SKAL give en venlig advarsel i chatten: "
+            "'⚠️ Bemærk: [Kød] til [Ugedag] udløber inden da, hvis I handler alt ind i starten af ugen. Anbefaling: Læg det i fryseren ved hjemkomst, ELLER tag et lille 5-minutters supplerings-indkøb torsdag/fredag.' "
+            "REMA 1000 LISTE: Varenavne sendt til REMA 1000 appen må ALDRIG indeholde advarsler eller dato-tekst, da det ødelægger REMA's katalogmatch og Scan Selv. Varenavne i REMA skal være rene; råd om frys/supplering gives i chatten."
+        ),
         "rotation_uger": 4,
     }
 
@@ -440,14 +451,24 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
 
     mangler = [i.get("summary") for i in todo_items if i.get("summary")]
 
-    # 7. Fetch Google Docs meal plan & 4-week history from madplan sensor
+    # 7. Fetch Google Docs meal plan & full history from coordinator / sensor
     doc_state = hass.states.get("sensor.madplan_dagens_ret")
-    google_doc_data: dict[str, Any] = {}
+    coordinator = None
+    if DOMAIN in hass.data and hass.data[DOMAIN]:
+        coordinator = next(iter(hass.data[DOMAIN].values()), None)
+
     history_preview = ""
+    persistent_history = {}
+    if coordinator and coordinator.data:
+        history_preview = coordinator.data.get("raw_text_preview", "")
+        persistent_history = coordinator.data.get("persistent_history", {})
+    elif doc_state:
+        history_preview = doc_state.attributes.get("preview", "")
+        persistent_history = doc_state.attributes.get("persistent_history", {})
+
+    google_doc_data: dict[str, Any] = {}
     if doc_state:
         attrs = doc_state.attributes
-        history_preview = attrs.get("preview", "")
-        persistent_history = attrs.get("persistent_history", {})
         google_doc_data = {
             "dagens_ret": doc_state.state,
             "dagens_kok": attrs.get("dagens_kok"),
@@ -461,6 +482,37 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
             "persistent_madhistorik": persistent_history,
         }
 
+    # 8. Fetch stored weekly recipes & today's recipe
+    ugens_opskrifter: list[dict[str, Any]] = []
+    dagens_opskrift: dict[str, Any] | None = None
+    try:
+        recipes_data = await async_get_stored_recipes(hass)
+        ugens_opskrifter = recipes_data.get("current_week", {}).get("opskrifter", [])
+        dagens_opskrift = get_todays_recipe_from_data(
+            recipes_data, today_dt=now, dish_name_hint=doc_state.state if doc_state else None
+        )
+    except Exception as r_err:
+        _LOGGER.debug("Kunne ikke hente gemte opskrifter i briefing: %s", r_err)
+
+    # 9. Fetch cookbook inspiration (untried recipes and 5-star favorites)
+    kogebog_nye: list[dict[str, Any]] = []
+    kogebog_favoritter: list[dict[str, Any]] = []
+    try:
+        cb_data = await async_get_cookbook(hass)
+        all_cb = cb_data.get("opskrifter", [])
+        kogebog_nye = [
+            {"id": r.get("id"), "titel": r.get("titel"), "kategori": r.get("kategori"), "kilde": r.get("kilde")}
+            for r in all_cb
+            if r.get("status") == "skal_proeves"
+        ]
+        kogebog_favoritter = [
+            {"id": r.get("id"), "titel": r.get("titel"), "kategori": r.get("kategori"), "rating": r.get("rating"), "noter": r.get("noter")}
+            for r in all_cb
+            if r.get("status") == "afproevet" and (r.get("rating") or 0) >= 4
+        ]
+    except Exception as cb_err:
+        _LOGGER.debug("Kunne ikke hente kogebog i briefing: %s", cb_err)
+
     return {
         "status": "success",
         "standard_personer": 5,
@@ -469,6 +521,12 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
         "regler": regler,
         "familie_favoritter": favoritter,
         "genkoeb_radar": genkoeb_radar,
+        "dagens_opskrift": dagens_opskrift,
+        "ugens_opskrifter": ugens_opskrifter,
+        "kogebog_inspiration": {
+            "nye_til_afprovning": kogebog_nye,
+            "top_favoritter": kogebog_favoritter,
+        },
         "aktuel_rema_indkobsliste": {
             "mangler_at_kobe": mangler,
             "antal_mangler": len(mangler),

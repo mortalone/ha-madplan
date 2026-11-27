@@ -38,6 +38,9 @@
     "sensor": {
       "dagens_ret": {
         "name": "Dagens ret"
+      },
+      "kogebog": {
+        "name": "Opskriftsbog"
       }
     },
     "button": {
