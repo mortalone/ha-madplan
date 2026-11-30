@@ -240,12 +240,35 @@ class GemIOpskriftsbogTool(llm.Tool):
         recipe_data = tool_input.tool_args
         res = await async_add_or_update_recipe(hass, recipe_data)
         invalidate_briefing_cache()
+        url = res.get("url") or f"https://smart.e-cart.dk/local/opskrifter/{res.get('id')}.html"
         return {
             "status": "success",
             "id": res.get("id"),
             "titel": res.get("titel"),
-            "message": f"Opskriften '{res.get('titel')}' er gemt i familiens opskriftsbog under status '{res.get('status')}'.",
+            "url": url,
+            "status_opskrift": res.get("status"),
+            "message": f"Opskriften '{res.get('titel')}' er gemt i familiens opskriftsbog! Se den online her: {url}",
         }
+
+
+class GemOpskriftTool(GemIOpskriftsbogTool):
+    """Tool to save a new recipe into the family cookbook (alias requested by ChatGPT)."""
+
+    name = "gemOpskrift"
+    description = (
+        "Gemmer en ny opskrift i familiens permanente kogebog (fra TikTok, video-screenshots, links eller engelsk tekst). "
+        "Oversætter automatisk til dansk, tilpasser mængder til 5 personer, og genererer en direkte mobilvenlig HTML-side."
+    )
+
+
+class OpdaterOpskriftTool(GemIOpskriftsbogTool):
+    """Tool to update an existing recipe in the family cookbook."""
+
+    name = "opdaterOpskrift"
+    description = (
+        "Opdaterer en eksisterende opskrift i familiens permanente kogebog uden at skabe dubletter "
+        "(f.eks. ændre ingredienser, guide, noter, status eller bedømmelse)."
+    )
 
 
 class RateOpskriftTool(llm.Tool):
@@ -277,12 +300,14 @@ class RateOpskriftTool(llm.Tool):
         if not res:
             return {"status": "error", "message": f"Fandt ikke opskrift med navnet '{identifier}'"}
         invalidate_briefing_cache()
+        url = res.get("url") or f"https://smart.e-cart.dk/local/opskrifter/{res.get('id')}.html"
         return {
             "status": "success",
             "titel": res.get("titel"),
             "rating": res.get("rating"),
             "noter": res.get("noter"),
-            "message": f"'{res.get('titel')}' er nu bedømt med {res.get('rating')} stjerner!",
+            "url": url,
+            "message": f"'{res.get('titel')}' er nu bedømt med {res.get('rating')} stjerner! Se den her: {url}",
         }
 
 
@@ -293,7 +318,7 @@ class HentOpskriftsbogTool(llm.Tool):
     name = "hentOpskriftsbog"
     description = (
         "Henter hele familiens opskriftsbog / kogebog med gemte opskrifter, bedømmelser (stjerner), "
-        "kategorier og opskrifter der venter på at blive afprøvet."
+        "kategorier, direkte HTML-links og opskrifter der venter på at blive afprøvet."
     )
     parameters = vol.Schema({
         vol.Optional("kategori", description="Valgfri filtrering efter kategori (f.eks. 'Kylling', 'Pasta', 'Simremad')"): str,
@@ -324,6 +349,16 @@ class HentOpskriftsbogTool(llm.Tool):
         }
 
 
+class HentKogebogTool(HentOpskriftsbogTool):
+    """Tool to browse recipes in the family cookbook (alias requested by ChatGPT)."""
+
+    name = "hentKogebog"
+    description = (
+        "Henter hele familiens opskriftsbog / kogebog med gemte opskrifter, bedømmelser (stjerner), "
+        "kategorier, direkte HTML-links og opskrifter der venter på at blive afprøvet."
+    )
+
+
 class MadplanLlmApi(llm.API):
     """LLM API exposing only the family's Madplan & REMA 1000 toolset."""
 
@@ -334,21 +369,22 @@ class MadplanLlmApi(llm.API):
             id="madplan",
             name="Madplan & REMA 1000",
         )
-        # Crucial: standard users (such as Lotte) can authenticate and access this API
         self.requires_admin = False
 
     async def async_get_api_instance(
         self, llm_context: llm.LLMContext
     ) -> llm.APIInstance:
-        """Return the API instance with only Madplan tools."""
+        """Return the API instance with all Madplan and Cookbook tools."""
         prompt = (
             "Du er familiens personlige madplan-, indkøbs- og kogebogsassistent. "
             "Brug 'hentUgensBriefing' til at hente ugens kalendervagter, favoritter, sæson, radar, tilbud, gemte uge-opskrifter og kogebogsinspiration. "
             "Brug 'hentRemaIndkobsliste' til at se hvad der aktuelt står på REMA 1000 indkøbslisten. "
             "Brug 'tilfojVarerTilRema' til at lægge godkendte varer direkte i familiens REMA 1000 indkøbsliste og gemme ugens opskrifter. "
-            "Brug 'gemIOpskriftsbog' til at gemme nye spændende opskrifter i familiens permanente kogebog (fra TikTok, videoer, screenshots, links eller engelsk tekst). "
+            "Brug 'gemOpskrift' eller 'gemIOpskriftsbog' til at gemme nye opskrifter i familiens permanente kogebog (fra TikTok, videoer, screenshots, links eller tekst) og få direkte HTML-link retur. "
+            "Brug 'opdaterOpskrift' til at opdatere eksisterende opskrifter uden at skabe dubletter. "
             "Brug 'rateOpskrift' til at give en opskrift 1-5 stjerner og tilføje noter. "
-            "Brug 'hentOpskriftsbog' til at søge eller bladre i familiens gemte kogebog."
+            "Brug 'hentKogebog' eller 'hentOpskriftsbog' til at søge eller bladre i familiens gemte kogebog. "
+            "Husk altid at give brugeren det direkte HTML-link ('url') når en opskrift gemmes eller planlægges!"
         )
         tools = [
             HentUgensBriefingTool(),
@@ -356,8 +392,11 @@ class MadplanLlmApi(llm.API):
             TilfojVarerTilRemaTool(),
             GemUgensOpskrifterTool(),
             GemIOpskriftsbogTool(),
+            GemOpskriftTool(),
+            OpdaterOpskriftTool(),
             RateOpskriftTool(),
             HentOpskriftsbogTool(),
+            HentKogebogTool(),
         ]
         return llm.APIInstance(self, prompt, llm_context, tools)
 

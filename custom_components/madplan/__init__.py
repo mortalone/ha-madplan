@@ -12,7 +12,12 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from .briefing import invalidate_briefing_cache
 from .const import DOMAIN
 from .coordinator import MadplanCoordinator
-from .cookbook import async_add_or_update_recipe, async_delete_recipe, async_rate_recipe
+from .cookbook import (
+    async_add_or_update_recipe,
+    async_build_cookbook_html,
+    async_delete_recipe,
+    async_rate_recipe,
+)
 from .mcp import async_register_madplan_mcp, async_unregister_madplan_mcp
 from .recipes import async_save_recipes
 
@@ -68,18 +73,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.services.async_register(DOMAIN, "gem_opskrifter", handle_gem_opskrifter)
 
     # Registrer service til at tilføje/opdatere opskrift i kogebogen
-    async def handle_gem_i_kogebog(call: ServiceCall) -> None:
+    async def handle_gem_i_kogebog(call: ServiceCall) -> dict[str, Any]:
         """Handle service call to save recipe in cookbook."""
         recipe_data = dict(call.data)
         if "opskrift" in call.data and isinstance(call.data["opskrift"], dict):
             recipe_data = call.data["opskrift"]
         _LOGGER.info("Gemmer opskrift i kogebog via service: %s", recipe_data.get("titel") or recipe_data.get("ret"))
-        await async_add_or_update_recipe(hass, recipe_data)
+        saved = await async_add_or_update_recipe(hass, recipe_data)
         invalidate_briefing_cache()
         await coordinator.async_request_refresh()
+        return {
+            "status": "success",
+            "id": saved.get("id"),
+            "titel": saved.get("titel"),
+            "url": saved.get("url"),
+            "message": f"'{saved.get('titel')}' er gemt i kogebogen! Se online: {saved.get('url')}",
+        }
 
-    if not hass.services.has_service(DOMAIN, "gem_i_kogebog"):
-        hass.services.async_register(DOMAIN, "gem_i_kogebog", handle_gem_i_kogebog)
+    for s_name in ["gem_i_kogebog", "gem_opskrift", "opdater_opskrift"]:
+        if not hass.services.has_service(DOMAIN, s_name):
+            hass.services.async_register(DOMAIN, s_name, handle_gem_i_kogebog)
 
     # Registrer service til at bedømme opskrift i kogebogen
     async def handle_rate_opskrift(call: ServiceCall) -> None:
@@ -107,6 +120,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not hass.services.has_service(DOMAIN, "slet_fra_kogebog"):
         hass.services.async_register(DOMAIN, "slet_fra_kogebog", handle_slet_fra_kogebog)
 
+    # Byg og opdater HTML-opskriftssider i www/opskrifter/
+    hass.async_create_task(async_build_cookbook_html(hass))
+
     # Registrer Madplan LLM API og MCP integration
     try:
         async_register_madplan_mcp(hass, entry)
@@ -133,7 +149,15 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinator.async_unload()
 
     if not hass.data[DOMAIN]:
-        for s in ["update", "gem_opskrifter", "gem_i_kogebog", "rate_opskrift", "slet_fra_kogebog"]:
+        for s in [
+            "update",
+            "gem_opskrifter",
+            "gem_i_kogebog",
+            "gem_opskrift",
+            "opdater_opskrift",
+            "rate_opskrift",
+            "slet_fra_kogebog",
+        ]:
             if hass.services.has_service(DOMAIN, s):
                 hass.services.async_remove(DOMAIN, s)
 
