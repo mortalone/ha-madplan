@@ -41,11 +41,41 @@ gem_i_kogebog:
       selector:
         text:
     kategori:
-      name: Kategori
-      description: F.eks. Kylling, Okse, Pasta, Hurtig mad, Simremad
+      name: Kategori (valgfri / legacy)
+      description: Valgfri kategori; udfyld hellere protein + rettype
       required: false
       selector:
         text:
+    protein:
+      name: Hovedråvare (protein)
+      description: Kylling, Oksekød, Svinekød, Fisk, Vegetar eller Andet
+      required: false
+      selector:
+        text:
+    rettype:
+      name: Rettype
+      description: Pasta, Ris & Wok, Ovn & Fad, Gryde & Simre, Pande & Grill, Wrap & Sandwich, Salat, Suppe, Pizza & Burger eller Klassisk dansk
+      required: false
+      selector:
+        text:
+    saeson:
+      name: Årstid
+      description: Liste over passende årstider (Helårs, Forår, Sommer, Efterår, Vinter)
+      required: false
+      selector:
+        object:
+    egenskaber:
+      name: Hverdagsprofil / Egenskaber
+      description: Liste f.eks. Hurtig hverdag, Slowcooker / Forberedelse, Weekend / Hygge, Restemad / 2 dage, Børnefavorit
+      required: false
+      selector:
+        object:
+    tags:
+      name: Frie søgetags
+      description: Liste over korte stikord (f.eks. tex-mex, one-pot, cremet, kold)
+      required: false
+      selector:
+        object:
     kilde:
       name: Kilde
       description: Oprindelig kilde, f.eks. TikTok / Instagram Reel

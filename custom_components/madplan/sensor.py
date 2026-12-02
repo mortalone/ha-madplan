@@ -116,6 +116,16 @@ class MadplanCookbookSensor(CoordinatorEntity[MadplanCoordinator], SensorEntity)
             r for r in afproevede if (r.get("rating") or 0) >= 4
         ]
         kategorier = sorted(list({r.get("kategori", "Hverdagsmad") for r in kogebog if r.get("kategori")}))
+        fordeling_protein: dict[str, int] = {}
+        fordeling_rettype: dict[str, int] = {}
+        fordeling_saeson: dict[str, int] = {}
+        for r in kogebog:
+            p = r.get("protein") or "Andet"
+            fordeling_protein[p] = fordeling_protein.get(p, 0) + 1
+            rt = r.get("rettype") or "Pande & Grill"
+            fordeling_rettype[rt] = fordeling_rettype.get(rt, 0) + 1
+            for s in (r.get("saeson") or ["Helårs"]):
+                fordeling_saeson[s] = fordeling_saeson.get(s, 0) + 1
 
         return {
             "opskrifter": kogebog,
@@ -124,6 +134,10 @@ class MadplanCookbookSensor(CoordinatorEntity[MadplanCoordinator], SensorEntity)
             "antal_afproevede": len(afproevede),
             "top_favoritter": top_favoritter,
             "kategorier": kategorier,
+            "fordeling_protein": fordeling_protein,
+            "fordeling_rettype": fordeling_rettype,
+            "fordeling_saeson": fordeling_saeson,
+            "kogebog_url": "https://smart.e-cart.dk/local/opskrifter/index.html",
             "nye_opskrifter_forslag": [r.get("titel") for r in skal_proeves],
             "sidst_opdateret": self.coordinator.data.get("sidst_opdateret"),
         }

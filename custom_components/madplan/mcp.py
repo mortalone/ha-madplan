@@ -14,7 +14,18 @@ from homeassistant.helpers import llm
 
 from .briefing import async_get_ugens_briefing, invalidate_briefing_cache
 from .const import DOMAIN
-from .cookbook import async_add_or_update_recipe, async_get_cookbook, async_rate_recipe
+from .cookbook import (
+    BASE_URL,
+    EGENSKAB_OPTIONS,
+    PROTEIN_OPTIONS,
+    RETTYPE_OPTIONS,
+    SAESON_OPTIONS,
+    async_add_or_update_recipe,
+    async_get_cookbook,
+    async_rate_recipe,
+    build_cookbook_index,
+    filter_recipes,
+)
 from .recipes import async_save_recipes
 
 _LOGGER = logging.getLogger(__name__)
@@ -213,14 +224,34 @@ class GemIOpskriftsbogTool(llm.Tool):
     description = (
         "Gemmer en ny eller opdateret opskrift i familiens permanente kogebog / opskriftsbibliotek "
         "(f.eks. udtrukket fra et TikTok screenshot, Instagram video, link eller engelsk tekst). "
-        "Opskriften gemmes med danske råvarer til 5 personer og Jacob-venlige mål."
+        "Udfyld altid de 4 faste facetter (protein, rettype, saeson, egenskaber) samt frie søgetags."
     )
     parameters = vol.Schema({
         vol.Required("titel", description="Rettens navn (f.eks. 'Crockpot Marry Me Chicken Sandwiches')"): str,
-        vol.Optional("kategori", default="Hverdagsmad", description="Kategori (f.eks. 'Kylling', 'Okse', 'Pasta', 'Simremad', 'Hurtig mad')"): str,
+        vol.Optional(
+            "protein",
+            description=f"Hovedråvare/protein – vælg én af: {', '.join(PROTEIN_OPTIONS)}",
+        ): str,
+        vol.Optional(
+            "rettype",
+            description=f"Rettype – vælg én af: {', '.join(RETTYPE_OPTIONS)}",
+        ): str,
+        vol.Optional(
+            "saeson",
+            description=f"Passende årstider som liste – vælg en eller flere af: {', '.join(SAESON_OPTIONS)}",
+        ): [str],
+        vol.Optional(
+            "egenskaber",
+            description=f"Hverdagsprofil/egenskaber som liste – vælg relevante af: {', '.join(EGENSKAB_OPTIONS)}",
+        ): [str],
+        vol.Optional(
+            "tags",
+            description="Frie, korte søgetags i små bogstaver (f.eks. ['tex-mex', 'one-pot', 'cremet', 'kold'])",
+        ): [str],
+        vol.Optional("kategori", description="Valgfri legacy-kategori (udfyld hellere protein + rettype)"): str,
         vol.Optional("kok", default="Jacob", description="Typisk kok ('Jacob' eller 'Lotte')"): str,
         vol.Optional("personer", default=5, description="Antal personer (standard: 5)"): int,
-        vol.Optional("tid_minutter", default=35, description="Samlet forventet tilberedningstid i minutter"): int,
+        vol.Optional("tid_minutter", default=35, description="Forventet tilberedningstid i minutter"): int,
         vol.Optional("kilde", default="Sociale medier", description="Oprindelig kilde (f.eks. 'TikTok Reel / @user')"): str,
         vol.Optional("kilde_url", default="", description="Valgfrit link til oprindelig video eller opskrift"): str,
         vol.Optional("ingredienser", description="Liste over ingredienser tilpasset REMA 1000 / danske supermarkeder"): [str],
@@ -240,11 +271,16 @@ class GemIOpskriftsbogTool(llm.Tool):
         recipe_data = tool_input.tool_args
         res = await async_add_or_update_recipe(hass, recipe_data)
         invalidate_briefing_cache()
-        url = res.get("url") or f"https://smart.e-cart.dk/local/opskrifter/{res.get('id')}.html"
+        url = res.get("url") or f"{BASE_URL}/{res.get('id')}.html"
         return {
             "status": "success",
             "id": res.get("id"),
             "titel": res.get("titel"),
+            "protein": res.get("protein"),
+            "rettype": res.get("rettype"),
+            "saeson": res.get("saeson"),
+            "egenskaber": res.get("egenskaber"),
+            "tags": res.get("tags"),
             "url": url,
             "status_opskrift": res.get("status"),
             "message": f"Opskriften '{res.get('titel')}' er gemt i familiens opskriftsbog! Se den online her: {url}",
@@ -257,7 +293,7 @@ class GemOpskriftTool(GemIOpskriftsbogTool):
     name = "gemOpskrift"
     description = (
         "Gemmer en ny opskrift i familiens permanente kogebog (fra TikTok, video-screenshots, links eller engelsk tekst). "
-        "Oversætter automatisk til dansk, tilpasser mængder til 5 personer, og genererer en direkte mobilvenlig HTML-side."
+        "Udfyld altid de 4 faste facetter (protein, rettype, saeson, egenskaber) samt frie søgetags, og få direkte HTML-link retur."
     )
 
 
@@ -267,7 +303,7 @@ class OpdaterOpskriftTool(GemIOpskriftsbogTool):
     name = "opdaterOpskrift"
     description = (
         "Opdaterer en eksisterende opskrift i familiens permanente kogebog uden at skabe dubletter "
-        "(f.eks. ændre ingredienser, guide, noter, status eller bedømmelse)."
+        "(f.eks. ændre facetter, tags, ingredienser, guide, noter, status eller bedømmelse)."
     )
 
 
@@ -300,7 +336,7 @@ class RateOpskriftTool(llm.Tool):
         if not res:
             return {"status": "error", "message": f"Fandt ikke opskrift med navnet '{identifier}'"}
         invalidate_briefing_cache()
-        url = res.get("url") or f"https://smart.e-cart.dk/local/opskrifter/{res.get('id')}.html"
+        url = res.get("url") or f"{BASE_URL}/{res.get('id')}.html"
         return {
             "status": "success",
             "titel": res.get("titel"),
@@ -312,17 +348,26 @@ class RateOpskriftTool(llm.Tool):
 
 
 class HentOpskriftsbogTool(llm.Tool):
-    """Tool to browse recipes in the family cookbook."""
+    """Tool to browse and filter recipes in the family cookbook."""
 
     integration = DOMAIN
     name = "hentOpskriftsbog"
     description = (
-        "Henter hele familiens opskriftsbog / kogebog med gemte opskrifter, bedømmelser (stjerner), "
-        "kategorier, direkte HTML-links og opskrifter der venter på at blive afprøvet."
+        "Søger og filtrerer i familiens opskriftsbog / kogebog ud fra hovedråvare (protein), rettype, årstid (saeson), "
+        "egenskab, frie tags, fritekstsøgning, max tilberedningstid, kok, nye retter eller favoritter."
     )
     parameters = vol.Schema({
-        vol.Optional("kategori", description="Valgfri filtrering efter kategori (f.eks. 'Kylling', 'Pasta', 'Simremad')"): str,
+        vol.Optional("protein", description=f"Filtrer på hovedråvare: {', '.join(PROTEIN_OPTIONS)}"): str,
+        vol.Optional("rettype", description=f"Filtrer på rettype: {', '.join(RETTYPE_OPTIONS)}"): str,
+        vol.Optional("saeson", description=f"Filtrer på årstid (inkluderer også Helårs): {', '.join(SAESON_OPTIONS)}"): str,
+        vol.Optional("egenskab", description=f"Filtrer på hverdagsprofil: {', '.join(EGENSKAB_OPTIONS)}"): str,
+        vol.Optional("tag", description="Filtrer på frit søgetag (f.eks. 'tex-mex', 'one-pot', 'kold')"): str,
+        vol.Optional("sogning", description="Fritekstsøgning på tværs af titel, ingredienser, noter og tags"): str,
+        vol.Optional("max_tid", description="Maksimal tilberedningstid i minutter (f.eks. 35)"): int,
+        vol.Optional("kok", description="Filtrer på kok ('Jacob' eller 'Lotte')"): str,
+        vol.Optional("kategori", description="Legacy kategori-filter (matcher kategori, protein eller rettype)"): str,
         vol.Optional("kun_nye", default=False, description="Sæt til True for kun at se opskrifter der endnu ikke er afprøvet"): bool,
+        vol.Optional("kun_favoritter", default=False, description="Sæt til True for kun at se favoritter med 4-5 stjerner"): bool,
     })
 
     async def async_call(
@@ -331,31 +376,43 @@ class HentOpskriftsbogTool(llm.Tool):
         tool_input: llm.ToolInput,
         llm_context: llm.LLMContext,
     ) -> dict[str, Any]:
-        """Execute the tool and return recipes."""
+        """Execute the tool and return filtered recipes plus full facet index."""
         data = await async_get_cookbook(hass)
-        opskrifter = data.get("opskrifter", [])
-        cat_filter = tool_input.tool_args.get("kategori")
-        kun_nye = tool_input.tool_args.get("kun_nye", False)
+        all_opskrifter = data.get("opskrifter", [])
+        args = tool_input.tool_args
 
-        if cat_filter:
-            opskrifter = [r for r in opskrifter if cat_filter.lower() in r.get("kategori", "").lower()]
-        if kun_nye:
-            opskrifter = [r for r in opskrifter if r.get("status") == "skal_proeves"]
+        filtered = filter_recipes(
+            all_opskrifter,
+            protein=args.get("protein"),
+            rettype=args.get("rettype"),
+            saeson=args.get("saeson"),
+            egenskab=args.get("egenskab"),
+            tag=args.get("tag"),
+            sogning=args.get("sogning"),
+            max_tid=args.get("max_tid"),
+            kok=args.get("kok"),
+            kategori=args.get("kategori"),
+            kun_nye=bool(args.get("kun_nye", False)),
+            kun_favoritter=bool(args.get("kun_favoritter", False)),
+        )
 
         return {
             "status": "success",
-            "antal": len(opskrifter),
-            "opskrifter": opskrifter,
+            "kogebog_url": f"{BASE_URL}/index.html",
+            "antal": len(filtered),
+            "antal_i_alt": len(all_opskrifter),
+            "indeks": build_cookbook_index(all_opskrifter),
+            "opskrifter": filtered,
         }
 
 
 class HentKogebogTool(HentOpskriftsbogTool):
-    """Tool to browse recipes in the family cookbook (alias requested by ChatGPT)."""
+    """Tool to browse and filter recipes in the family cookbook (alias requested by ChatGPT)."""
 
     name = "hentKogebog"
     description = (
-        "Henter hele familiens opskriftsbog / kogebog med gemte opskrifter, bedømmelser (stjerner), "
-        "kategorier, direkte HTML-links og opskrifter der venter på at blive afprøvet."
+        "Søger og filtrerer i familiens opskriftsbog / kogebog ud fra hovedråvare (protein), rettype, årstid (saeson), "
+        "egenskab, frie tags, fritekstsøgning, max tilberedningstid, kok, nye retter eller favoritter."
     )
 
 
@@ -377,13 +434,14 @@ class MadplanLlmApi(llm.API):
         """Return the API instance with all Madplan and Cookbook tools."""
         prompt = (
             "Du er familiens personlige madplan-, indkøbs- og kogebogsassistent. "
-            "Brug 'hentUgensBriefing' til at hente ugens kalendervagter, favoritter, sæson, radar, tilbud, gemte uge-opskrifter og kogebogsinspiration. "
+            "Brug 'hentUgensBriefing' til at hente ugens kalendervagter, favoritter, sæson, radar, tilbud, gemte uge-opskrifter og sæsonfiltreret kogebogsinspiration. "
             "Brug 'hentRemaIndkobsliste' til at se hvad der aktuelt står på REMA 1000 indkøbslisten. "
             "Brug 'tilfojVarerTilRema' til at lægge godkendte varer direkte i familiens REMA 1000 indkøbsliste og gemme ugens opskrifter. "
-            "Brug 'gemOpskrift' eller 'gemIOpskriftsbog' til at gemme nye opskrifter i familiens permanente kogebog (fra TikTok, videoer, screenshots, links eller tekst) og få direkte HTML-link retur. "
+            "Brug 'gemOpskrift' (eller 'gemIOpskriftsbog') til at gemme nye opskrifter i familiens permanente kogebog og udfyld altid de 4 faste facetter: "
+            f"protein ({', '.join(PROTEIN_OPTIONS)}), rettype ({', '.join(RETTYPE_OPTIONS)}), saeson ({', '.join(SAESON_OPTIONS)}), egenskaber ({', '.join(EGENSKAB_OPTIONS)}) samt frie søgetags. "
             "Brug 'opdaterOpskrift' til at opdatere eksisterende opskrifter uden at skabe dubletter. "
             "Brug 'rateOpskrift' til at give en opskrift 1-5 stjerner og tilføje noter. "
-            "Brug 'hentKogebog' eller 'hentOpskriftsbog' til at søge eller bladre i familiens gemte kogebog. "
+            "Brug 'hentKogebog' (eller 'hentOpskriftsbog') med facetfiltre til at søge eller filtrere i kogebogen. "
             "Husk altid at give brugeren det direkte HTML-link ('url') når en opskrift gemmes eller planlægges!"
         )
         tools = [

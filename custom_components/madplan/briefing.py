@@ -10,7 +10,7 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN
-from .cookbook import async_get_cookbook
+from .cookbook import BASE_URL, async_get_cookbook, build_cookbook_index
 from .recipes import async_get_stored_recipes, get_todays_recipe_from_data
 
 _LOGGER = logging.getLogger(__name__)
@@ -494,22 +494,60 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
     except Exception as r_err:
         _LOGGER.debug("Kunne ikke hente gemte opskrifter i briefing: %s", r_err)
 
-    # 9. Fetch cookbook inspiration (untried recipes and 5-star favorites)
+    # 9. Fetch cookbook inspiration (season-smart faceted index)
     kogebog_nye: list[dict[str, Any]] = []
     kogebog_favoritter: list[dict[str, Any]] = []
+    kogebog_indeks: dict[str, Any] = {}
+    uden_for_saeson_antal = 0
     try:
         cb_data = await async_get_cookbook(hass)
         all_cb = cb_data.get("opskrifter", [])
+        kogebog_indeks = build_cookbook_index(all_cb)
+
+        def _compact_cb(r: dict[str, Any]) -> dict[str, Any]:
+            item: dict[str, Any] = {
+                "id": r.get("id"),
+                "titel": r.get("titel"),
+                "protein": r.get("protein"),
+                "rettype": r.get("rettype"),
+                "saeson": r.get("saeson", ["Helårs"]),
+                "egenskaber": r.get("egenskaber", []),
+                "tid_minutter": r.get("tid_minutter"),
+                "kok": r.get("kok"),
+                "url": r.get("url"),
+            }
+            if r.get("rating") is not None:
+                item["rating"] = r.get("rating")
+            if r.get("noter"):
+                item["noter"] = str(r.get("noter"))[:160]
+            return item
+
+        def _matches_season(r: dict[str, Any]) -> bool:
+            saes = [s.lower() for s in (r.get("saeson") or ["Helårs"])]
+            return cur_season.lower() in saes or "helårs" in saes
+
+        in_season = [r for r in all_cb if _matches_season(r)]
+        uden_for_saeson_antal = len(all_cb) - len(in_season)
+
+        # Put exact season matches (e.g. 'Vinter') ahead of 'Helårs'
+        in_season.sort(
+            key=lambda r: (
+                0 if cur_season.lower() in [s.lower() for s in (r.get("saeson") or [])] else 1,
+                -(r.get("rating") or 0),
+                str(r.get("titel") or "").lower(),
+            )
+        )
+
         kogebog_nye = [
-            {"id": r.get("id"), "titel": r.get("titel"), "kategori": r.get("kategori"), "kilde": r.get("kilde")}
-            for r in all_cb
+            _compact_cb(r)
+            for r in in_season
             if r.get("status") == "skal_proeves"
-        ]
+        ][:20]
         kogebog_favoritter = [
-            {"id": r.get("id"), "titel": r.get("titel"), "kategori": r.get("kategori"), "rating": r.get("rating"), "noter": r.get("noter")}
-            for r in all_cb
+            _compact_cb(r)
+            for r in in_season
             if r.get("status") == "afproevet" and (r.get("rating") or 0) >= 4
-        ]
+        ][:20]
     except Exception as cb_err:
         _LOGGER.debug("Kunne ikke hente kogebog i briefing: %s", cb_err)
 
@@ -524,8 +562,17 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
         "dagens_opskrift": dagens_opskrift,
         "ugens_opskrifter": ugens_opskrifter,
         "kogebog_inspiration": {
+            "kogebog_url": f"{BASE_URL}/index.html",
+            "aktuel_saeson": cur_season,
+            "indeks": kogebog_indeks,
             "nye_til_afprovning": kogebog_nye,
             "top_favoritter": kogebog_favoritter,
+            "uden_for_saeson_antal": uden_for_saeson_antal,
+            "tip": (
+                f"Listen ovenfor er automatisk prioriteret til {cur_season} + Helårs. "
+                "Brug 'hentKogebog' med filtre (protein, rettype, saeson, egenskab, tag, sogning, max_tid) "
+                "hvis familien ønsker særlige retter eller vil se opskrifter uden for sæsonen."
+            ),
         },
         "aktuel_rema_indkobsliste": {
             "mangler_at_kobe": mangler,
