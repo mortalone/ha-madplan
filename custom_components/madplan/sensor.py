@@ -127,12 +127,32 @@ class MadplanCookbookSensor(CoordinatorEntity[MadplanCoordinator], SensorEntity)
             for s in (r.get("saeson") or ["Helårs"]):
                 fordeling_saeson[s] = fordeling_saeson.get(s, 0) + 1
 
+        def _compact(r: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "id": r.get("id"),
+                "titel": r.get("titel"),
+                "kategori": r.get("kategori"),
+                "protein": r.get("protein"),
+                "rettype": r.get("rettype"),
+                "saeson": r.get("saeson", ["Helårs"]),
+                "egenskaber": r.get("egenskaber", []),
+                "tags": r.get("tags", []),
+                "kok": r.get("kok"),
+                "tid_minutter": r.get("tid_minutter"),
+                "status": r.get("status"),
+                "rating": r.get("rating"),
+                "url": r.get("url"),
+            }
+
+        compact_all = [_compact(r) for r in kogebog]
+        compact_fav = [_compact(r) for r in top_favoritter]
+
         return {
-            "opskrifter": kogebog,
+            "opskrifter": compact_all,
             "antal_opskrifter": len(kogebog),
             "antal_skal_proeves": len(skal_proeves),
             "antal_afproevede": len(afproevede),
-            "top_favoritter": top_favoritter,
+            "top_favoritter": compact_fav,
             "kategorier": kategorier,
             "fordeling_protein": fordeling_protein,
             "fordeling_rettype": fordeling_rettype,

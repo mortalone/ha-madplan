@@ -14,7 +14,7 @@ gem_opskrifter:
         object:
     uge:
       name: Ugenummer
-      description: Ugenummer (standard: den aktuelle uge).
+      description: "Ugenummer (standard: den aktuelle uge)."
       required: false
       selector:
         number:
@@ -22,7 +22,7 @@ gem_opskrifter:
           max: 53
     aar:
       name: Årstal
-      description: Årstal (standard: det aktuelle år).
+      description: "Årstal (standard: det aktuelle år)."
       required: false
       selector:
         number:
