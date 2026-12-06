@@ -351,6 +351,81 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
     h_events = cal_events_dict.get(hol_cal, {}).get("events", []) + cal_events_dict.get(dnk_cal, {}).get("events", [])
 
     # 6. Build day-by-day overview for today, tomorrow, and entire upcoming week (through Sunday)
+    def _extract_dt(raw: Any) -> tuple[str, str, datetime.datetime | None, bool]:
+        if isinstance(raw, dict):
+            raw_str = str(raw.get("dateTime") or raw.get("date") or "").strip()
+        else:
+            raw_str = str(raw or "").strip()
+        if not raw_str:
+            return "", "", None, False
+        if len(raw_str) == 10 and "T" not in raw_str:
+            return raw_str, "", None, True
+        try:
+            dt_val = datetime.datetime.fromisoformat(raw_str)
+            if dt_val.tzinfo is not None:
+                dt_val = dt_val.astimezone().replace(tzinfo=None)
+            return dt_val.strftime("%Y-%m-%d"), dt_val.strftime("%H:%M"), dt_val, False
+        except ValueError:
+            return raw_str[:10], raw_str[11:16] if len(raw_str) >= 16 else "", None, False
+
+    def _event_matches_date(ev: dict[str, Any], target_date: str) -> tuple[bool, str, str, bool]:
+        s_date, s_time, s_dt, s_all_day = _extract_dt(ev.get("start"))
+        e_date, e_time, e_dt, _ = _extract_dt(ev.get("end"))
+        if not s_date:
+            return False, "", "", False
+        if s_all_day:
+            if e_date and e_date > s_date:
+                matched = s_date <= target_date < e_date
+            else:
+                matched = s_date == target_date
+            return matched, "Heldag", "Heldag", True
+
+        if s_dt and e_dt:
+            day_start = datetime.datetime.strptime(target_date, "%Y-%m-%d")
+            day_end = day_start + datetime.timedelta(days=1)
+            if not (s_dt < day_end and e_dt > day_start):
+                return False, "", "", False
+            # Overnight event ending early morning (e.g. Quinyx Fridøgn 08:00-08:00) belongs to start day
+            if s_date < target_date and e_date == target_date and e_time <= "09:00":
+                return False, "", "", False
+            eff_start = s_time if s_date == target_date else "00:00"
+            eff_end = e_time if e_date == target_date else "23:59"
+            return True, eff_start, eff_end, False
+
+        matched = s_date <= target_date <= (e_date or s_date)
+        return matched, s_time, e_time, False
+
+    def _analyze_parent_shift(
+        events: list[dict[str, Any]], target_date: str, default_loc: str
+    ) -> tuple[bool, str, str]:
+        shifts: list[tuple[bool, str, str, str]] = []
+        has_fridogn = False
+        for ev in events:
+            matched, s_time, e_time, is_all_day = _event_matches_date(ev, target_date)
+            if not matched:
+                continue
+            summary = str(ev.get("summary", "")).lower()
+            desc = str(ev.get("description", "")).lower()
+            if "fridøgn" in summary or "fridøgn" in desc:
+                has_fridogn = True
+                continue
+            loc = ev.get("location") or default_loc
+            time_span = "heldag" if is_all_day else f"{s_time}-{e_time}"
+            if is_all_day or e_time > "19:00":
+                shifts.append((True, e_time or "23:59", f"Arbejde {time_span} ({loc}) – spiser på arbejde", "spiser_paa_arbejde"))
+            elif e_time > "16:30":
+                shifts.append((True, e_time, f"Arbejde {time_span} ({loc}) – kommer sent hjem til aftensmad", "sen_hjemkomst"))
+            else:
+                shifts.append((False, e_time, f"Arbejde/møde {time_span} ({loc}) – hjemme til aften", "hjemme_til_aften"))
+
+        if shifts:
+            shifts.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            top = shifts[0]
+            return top[0], " / ".join(s[2] for s in shifts), top[3]
+        if has_fridogn:
+            return False, "Planlagt fridøgn (hjemme)", "hjemme"
+        return False, "Fri / hjemme", "hjemme"
+
     days: list[dict[str, Any]] = []
     days_to_end_of_next_week = (6 - now.weekday()) + 7
     total_days = max(10, days_to_end_of_next_week + 1)
@@ -360,57 +435,65 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
         target_md = target_dt.strftime("%m-%d")
         day_name = WEEKDAYS_DA[target_dt.weekday()]
 
-        # Lotte shift
-        ns_l_work = False
-        ns_l_desc = "Fri / hjemme"
-        for ev in l_events:
-            ev_start = str(ev.get("start", ""))[:10]
-            ev_end = str(ev.get("end", ""))[:10]
-            if ev_start <= target_date <= ev_end:
-                summary = str(ev.get("summary", "")).lower()
-                desc = str(ev.get("description", "")).lower()
-                if "fridøgn" in summary or "fridøgn" in desc:
-                    ns_l_desc = "Planlagt fridøgn"
-                else:
-                    ns_l_work = True
-                    start_t = str(ev.get("start", ""))[11:16]
-                    end_t = str(ev.get("end", ""))[11:16]
-                    loc = ev.get("location", "Toreby")
-                    ns_l_desc = f"Arbejde {start_t}-{end_t} ({loc})"
+        ns_l_work, ns_l_desc, l_status = _analyze_parent_shift(l_events, target_date, "Toreby")
+        ns_j_work, ns_j_desc, j_status = _analyze_parent_shift(j_events, target_date, "Sølyst")
 
-        # Jacob shift
-        ns_j_work = False
-        ns_j_desc = "Fri / hjemme"
-        for ev in j_events:
-            ev_start = str(ev.get("start", ""))[:10]
-            ev_end = str(ev.get("end", ""))[:10]
-            if ev_start <= target_date <= ev_end:
-                summary = str(ev.get("summary", "")).lower()
-                desc = str(ev.get("description", "")).lower()
-                if "fridøgn" in summary or "fridøgn" in desc:
-                    ns_j_desc = "Planlagt fridøgn"
-                else:
-                    ns_j_work = True
-                    start_t = str(ev.get("start", ""))[11:16]
-                    end_t = str(ev.get("end", ""))[11:16]
-                    loc = ev.get("location", "Sølyst")
-                    ns_j_desc = f"Arbejde {start_t}-{end_t} ({loc})"
+        # Kids & family events (with timestamps, owner, location & dinner-overlap flag)
+        seen_ev: dict[tuple[str, str, str], dict[str, Any]] = {}
+        named_cals = [
+            ("Fælles", f_events),
+            ("Dicte", d_events),
+            ("Malte", m_events),
+            ("Silje", s_events),
+        ]
+        for owner, ev_list in named_cals:
+            for ev in ev_list:
+                matched, s_time, e_time, is_all_day = _event_matches_date(ev, target_date)
+                if not matched:
+                    continue
+                summary = str(ev.get("summary") or "").strip()
+                if not summary:
+                    continue
+                loc = str(ev.get("location") or "").strip()
+                key = (summary.lower(), s_time, e_time)
+                overlaps_dinner = is_all_day or (e_time >= "16:30" and s_time <= "21:30")
+                entry = {
+                    "hvem": owner,
+                    "titel": summary,
+                    "start": s_time,
+                    "slut": e_time,
+                    "heldag": is_all_day,
+                    "sted": loc or None,
+                    "paavirker_aftensmad": overlaps_dinner,
+                }
+                # Prefer specific child owner over generic 'Fælles' when mirrored
+                if key not in seen_ev or (seen_ev[key]["hvem"] == "Fælles" and owner != "Fælles"):
+                    seen_ev[key] = entry
 
-        # Kids
+        aftaler_detaljer = sorted(
+            seen_ev.values(),
+            key=lambda x: ("00:00" if x["heldag"] else x["start"], x["titel"]),
+        )
         kids_events: list[str] = []
-        for ev in f_events + d_events + m_events + s_events:
-            ev_start = str(ev.get("start", ""))[:10]
-            if ev_start == target_date:
-                summary = ev.get("summary")
-                if summary and summary not in kids_events:
-                    kids_events.append(summary)
+        dinner_impact_count = 0
+        for item in aftaler_detaljer:
+            t_label = "Heldag" if item["heldag"] else f"{item['start']}-{item['slut']}"
+            parts = [f"{t_label} | {item['titel']}"]
+            if item["sted"]:
+                parts.append(f"({item['sted']})")
+            if item["hvem"] != "Fælles" and item["hvem"].lower() not in item["titel"].lower():
+                parts.append(f"[{item['hvem']}]")
+            if item["paavirker_aftensmad"]:
+                dinner_impact_count += 1
+                parts.append("⚠️ Overlapper spisetid/aften")
+            kids_events.append(" ".join(parts))
 
         # Holidays & special occasions
         hol_name = FASTE_MAERKEDAGE.get(target_md)
         if not hol_name:
             for ev in h_events:
-                ev_start = str(ev.get("start", ""))[:10]
-                if ev_start == target_date:
+                matched, _, _, _ = _event_matches_date(ev, target_date)
+                if matched:
                     hol_name = ev.get("summary")
                     break
         if target_dt.month == 12 and not hol_name and target_dt.weekday() in [4, 5, 6]:
@@ -438,12 +521,32 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
         if hol_name:
             guideline += f" [MÆRKEDAG]: {hol_name}"
 
+        # Estimate home-for-dinner summary note
+        status_notes: list[str] = []
+        if l_status == "spiser_paa_arbejde":
+            status_notes.append("Lotte på arbejde (spiser ude)")
+        elif l_status == "sen_hjemkomst":
+            status_notes.append("Lotte kommer sent hjem fra arbejde")
+        if j_status == "spiser_paa_arbejde":
+            status_notes.append("Jacob på arbejde (spiser ude)")
+        elif j_status == "sen_hjemkomst":
+            status_notes.append("Jacob kommer sent hjem fra arbejde")
+        if dinner_impact_count > 0:
+            status_notes.append(f"{dinner_impact_count} aftale(r) overlapper spisetid/aften (tjek om nogen spiser ude eller kommer sent hjem)")
+        spisende_note = (
+            "; ".join(status_notes)
+            if status_notes
+            else "Alle 5 forventes hjemme til normal spisetid (ca. kl. 18:00)"
+        )
+
         days.append({
             "dato": target_date,
             "ugedag": day_name,
             "lotte": ns_l_desc,
             "jacob": ns_j_desc,
             "boern_og_faelles": kids_events if kids_events else "Ingen særlige planer",
+            "aftaler_detaljer": aftaler_detaljer,
+            "spisende_status": spisende_note,
             "maerkedag": hol_name,
             "kok": cook,
             "anbefaling": guideline,
