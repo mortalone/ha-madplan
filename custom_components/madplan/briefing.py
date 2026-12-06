@@ -9,8 +9,10 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant
 
+from .buffer import get_buffer_manager
 from .const import DOMAIN
 from .cookbook import BASE_URL, async_get_cookbook, build_cookbook_index
+from .freezer import CAPACITY_GUIDANCE, get_freezer_manager
 from .recipes import async_get_stored_recipes, get_todays_recipe_from_data
 
 _LOGGER = logging.getLogger(__name__)
@@ -680,6 +682,21 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
         "aktuel_rema_indkobsliste": {
             "mangler_at_kobe": mangler,
             "antal_mangler": len(mangler),
+        },
+        "indkoebsbuffer": {
+            "udskudte_indkoeb": get_buffer_manager(hass).list_items(status="deferred"),
+            "manglende_indkoeb": get_buffer_manager(hass).list_items(status="unavailable"),
+            "fejlede_produktmatches": get_buffer_manager(hass).list_items(status="unmatched"),
+            "afventende": get_buffer_manager(hass).list_items(status="pending"),
+        },
+        "fryserlager": {
+            "beholdning": get_freezer_manager(hass).list_items(),
+            "reserverede_frostvarer": get_freezer_manager(hass).list_items(status="reserved"),
+            "kommende_optoeningsopgaver": get_freezer_manager(hass).get_upcoming_thaw_tasks(),
+        },
+        "frysekapacitet": {
+            "niveau": get_freezer_manager(hass).capacity,
+            "vejledning": CAPACITY_GUIDANCE.get(get_freezer_manager(hass).capacity, ""),
         },
         "ugens_bedste_tilbud": ugens_bedste_tilbud,
         "butiks_strategi": {

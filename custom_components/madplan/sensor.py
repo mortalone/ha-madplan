@@ -11,8 +11,10 @@ from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .buffer import get_buffer_manager
 from .const import DOMAIN, NAME
 from .coordinator import MadplanCoordinator
+from .freezer import get_freezer_manager
 
 
 async def async_setup_entry(
@@ -25,6 +27,8 @@ async def async_setup_entry(
     async_add_entities([
         MadplanDishSensor(coordinator, entry),
         MadplanCookbookSensor(coordinator, entry),
+        MadplanBufferSensor(hass, coordinator, entry),
+        MadplanFreezerSensor(hass, coordinator, entry),
     ])
 
 
@@ -161,4 +165,74 @@ class MadplanCookbookSensor(CoordinatorEntity[MadplanCoordinator], SensorEntity)
             "nye_opskrifter_forslag": [r.get("titel") for r in skal_proeves],
             "sidst_opdateret": self.coordinator.data.get("sidst_opdateret"),
         }
+
+
+class MadplanBufferSensor(CoordinatorEntity[MadplanCoordinator], SensorEntity):
+    """Sensor exposing the persistent shopping buffer (active, deferred, missing, unmatched)."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Indkøbsbuffer"
+    _attr_icon = "mdi:cart-arrow-down"
+
+    def __init__(self, hass: HomeAssistant, coordinator: MadplanCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator)
+        self._hass = hass
+        self._attr_unique_id = f"{entry.entry_id}_indkoebsbuffer"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=NAME,
+            manufacturer="Familien Hansen",
+            model="Google Docs AI Parser",
+            entry_type=DeviceEntryType.SERVICE,
+        )
+
+    @property
+    def native_value(self) -> int:
+        return len(get_buffer_manager(self._hass).list_items(open_only=True))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        mgr = get_buffer_manager(self._hass)
+        return {
+            "aktiv_indkoebsliste": mgr.list_items(status="active"),
+            "koebes_senere": mgr.list_items(status="deferred"),
+            "manglende_varer": mgr.list_items(status="unavailable"),
+            "fejlede_matches": mgr.list_items(status="unmatched"),
+            "afventende": mgr.list_items(status="pending"),
+        }
+
+
+class MadplanFreezerSensor(CoordinatorEntity[MadplanCoordinator], SensorEntity):
+    """Sensor exposing the persistent freezer inventory, reservations, thaw tasks, and capacity."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Fryserlager"
+    _attr_icon = "mdi:snowflake"
+
+    def __init__(self, hass: HomeAssistant, coordinator: MadplanCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator)
+        self._hass = hass
+        self._attr_unique_id = f"{entry.entry_id}_fryserlager"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=NAME,
+            manufacturer="Familien Hansen",
+            model="Google Docs AI Parser",
+            entry_type=DeviceEntryType.SERVICE,
+        )
+
+    @property
+    def native_value(self) -> int:
+        return len(get_freezer_manager(self._hass).list_items())
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        mgr = get_freezer_manager(self._hass)
+        return {
+            "frysekapacitet": mgr.capacity,
+            "fryserlager": mgr.list_items(),
+            "reserverede_frostvarer": mgr.list_items(status="reserved"),
+            "skal_tages_op": mgr.get_upcoming_thaw_tasks(),
+        }
+
 

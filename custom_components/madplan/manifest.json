@@ -7,5 +7,5 @@
   "integration_type": "service",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/mortalone/ha-madplan/issues",
-  "version": "1.4.2"
+  "version": "1.5.0"
 }

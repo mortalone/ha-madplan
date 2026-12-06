@@ -10,6 +10,7 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 
 from .briefing import invalidate_briefing_cache
+from .buffer import get_buffer_manager
 from .const import DOMAIN
 from .coordinator import MadplanCoordinator
 from .cookbook import (
@@ -18,17 +19,21 @@ from .cookbook import (
     async_delete_recipe,
     async_rate_recipe,
 )
+from .freezer import get_freezer_manager
 from .mcp import async_register_madplan_mcp, async_unregister_madplan_mcp
 from .recipes import async_save_recipes
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BUTTON, Platform.CALENDAR]
+PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BUTTON, Platform.CALENDAR, Platform.SELECT]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Madplan from a config entry."""
     hass.data.setdefault(DOMAIN, {})
+
+    await get_buffer_manager(hass).async_load()
+    await get_freezer_manager(hass).async_load()
 
     config_data = {**entry.data, **entry.options}
     coordinator = MadplanCoordinator(hass, config_data)

@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import llm
 
 from .briefing import async_get_ugens_briefing, invalidate_briefing_cache
+from .buffer import BUFFER_STATUSES, get_buffer_manager
 from .const import DOMAIN
 from .cookbook import (
     BASE_URL,
@@ -26,6 +27,7 @@ from .cookbook import (
     build_cookbook_index,
     filter_recipes,
 )
+from .freezer import FREEZER_CAPACITIES, FREEZER_STATUSES, get_freezer_manager
 from .recipes import async_save_recipes
 from .rema import (
     async_add_verified_items,
@@ -225,18 +227,49 @@ class TilfojVarerTilRemaTool(llm.Tool):
         if opskrifter and isinstance(opskrifter, list):
             await async_save_recipes(hass, opskrifter)
 
+        buf_mgr = get_buffer_manager(hass)
+        deferred_results: list[dict[str, Any]] = []
+        immediate_items: list[Any] = []
+        for it in items:
+            if isinstance(it, dict) and str(it.get("status") or "").lower() == "deferred":
+                saved, _ = await buf_mgr.async_upsert_item(it)
+                deferred_results.append({
+                    "requested": it.get("name") or it,
+                    "parsed_name": saved["name"],
+                    "requested_quantity": saved["quantity"],
+                    "status": "deferred",
+                    "buffer_id": saved["id"],
+                    "purchase_from": saved.get("purchase_from"),
+                    "reason": saved.get("reason") or "Udskudt indkøb",
+                })
+            else:
+                immediate_items.append(it)
+
         try:
-            res = await async_add_verified_items(hass, items, on_unmatched=on_unmatched)
+            res = (
+                await async_add_verified_items(hass, immediate_items, on_unmatched=on_unmatched)
+                if immediate_items
+                else {"status": "success", "requested_count": 0, "verified_count": 0, "failed_count": 0, "results": [], "debug": []}
+            )
         except Exception as err:
             _LOGGER.warning("Fejl ved tilføjelse til REMA indkøbsliste: %s", err)
             return {"status": "error", "message": str(err)}
 
-        if res.get("verified_count", 0) > 0 or opskrifter:
+        if res.get("results"):
+            await buf_mgr.async_record_rema_results(res["results"])
+
+        if deferred_results:
+            res["results"] = list(res.get("results", [])) + deferred_results
+            res["deferred_count"] = len(deferred_results)
+
+        if res.get("verified_count", 0) > 0 or deferred_results or opskrifter:
             invalidate_briefing_cache()
 
         msg = (
             f"{res['verified_count']} af {res['requested_count']} varer er verificeret på REMA 1000 indkøbslisten."
         )
+        if deferred_results:
+            msg += f" {len(deferred_results)} varer er gemt som udskudte i indkøbsbufferen."
         if res.get("failed_count", 0) > 0:
             msg += f" {res['failed_count']} varer blev ikke automatisk tilføjet (se 'results')."
         if opskrifter:
@@ -565,6 +598,315 @@ class HentKogebogTool(HentOpskriftsbogTool):
     )
 
 
+class HentIndkoebsbufferTool(llm.Tool):
+    """Tool to inspect the persistent shopping buffer."""
+
+    integration = DOMAIN
+    name = "hentIndkoebsbuffer"
+    description = (
+        "Henter familiens vedvarende indkøbsbuffer fra Home Assistant (udskudte indkøb, manglende varer, "
+        "fejlede produktmatches, aktive/afventende varer). Kan valgfrit synkronisere aktive poster mod REMA-listen først."
+    )
+    parameters = vol.Schema({
+        vol.Optional("status", description="Filtrér på status (pending/active/deferred/unavailable/unmatched/purchased/cancelled)."): str,
+        vol.Optional("week", description="Filtrér på madplanuge, f.eks. '2026-W50'."): str,
+        vol.Optional("store", description="Filtrér på butik, f.eks. 'REMA 1000'."): str,
+        vol.Optional("open_only", description="Kun åbne poster (standard false).", default=False): bool,
+        vol.Optional("sync_with_rema", description="Synkronisér aktive poster mod REMA-listen først (standard false).", default=False): bool,
+    })
+
+    async def async_call(self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext) -> dict[str, Any]:
+        args = tool_input.tool_args
+        mgr = get_buffer_manager(hass)
+        sync_summary = None
+        if args.get("sync_with_rema"):
+            sync_summary = await mgr.async_sync_with_rema_list()
+            invalidate_briefing_cache()
+        items = mgr.list_items(
+            status=args.get("status"),
+            week=args.get("week"),
+            store=args.get("store"),
+            open_only=bool(args.get("open_only", False)),
+        )
+        return {"status": "success", "count": len(items), "items": items, "sync_summary": sync_summary}
+
+
+class OpretIndkoebspostTool(llm.Tool):
+    """Tool to create or deduplicated-upsert an item in the shopping buffer."""
+
+    integration = DOMAIN
+    name = "opretIndkoebspost"
+    description = (
+        "Opretter (eller opdaterer uden dubletter) en varepost i den vedvarende indkøbsbuffer, "
+        "f.eks. et udskudt indkøb ('deferred') med purchase_from/purchase_by og tilknyttet ret."
+    )
+    parameters = vol.Schema({
+        vol.Required("name", description="Varenavn, f.eks. 'Flæskesteg'"): str,
+        vol.Optional("brand", description="Evt. ønsket mærke"): str,
+        vol.Optional("quantity", description="Antal pakker/enheder", default=1): vol.Coerce(int),
+        vol.Optional("package_size", description="Pakningsstørrelse (tal)"): vol.Coerce(float),
+        vol.Optional("unit", description="Enhed (g, kg, ml, l, stk, ... )"): str,
+        vol.Optional("store", description="Butik (standard 'REMA 1000')", default="REMA 1000"): str,
+        vol.Optional("product_id", description="Kendt REMA produkt-ID"): vol.Coerce(int),
+        vol.Optional("status", description="Status: pending/active/deferred/unavailable/unmatched/purchased/cancelled", default="pending"): vol.In(list(BUFFER_STATUSES)),
+        vol.Optional("reason", description="Begrundelse for status (f.eks. 'Begrænset frysekapacitet' eller 'Udsolgt')"): str,
+        vol.Optional("purchase_from", description="Tidligste indkøbsdato (YYYY-MM-DD)"): str,
+        vol.Optional("purchase_by", description="Seneste indkøbsdato (YYYY-MM-DD)"): str,
+        vol.Optional("meal", description="Tilknyttet ret"): str,
+        vol.Optional("meal_date", description="Dato for retten (YYYY-MM-DD)"): str,
+        vol.Optional("week", description="Tilknyttet madplanuge"): str,
+        vol.Optional("storage_type", description="Opbevaringstype (køl, frys, tørvare)"): str,
+    })
+
+    async def async_call(self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext) -> dict[str, Any]:
+        try:
+            item, created = await get_buffer_manager(hass).async_upsert_item(dict(tool_input.tool_args))
+        except Exception as err:
+            return {"status": "error", "message": str(err)}
+        invalidate_briefing_cache()
+        return {"status": "success", "created": created, "item": item}
+
+
+class OpdaterIndkoebspostTool(llm.Tool):
+    """Tool to update status, dates, quantity, or metadata on an existing buffer item."""
+
+    integration = DOMAIN
+    name = "opdaterIndkoebspost"
+    description = "Opdaterer status, begrundelse, datoer eller mængde på en eksisterende post i indkøbsbufferen uden at miste metadata."
+    parameters = vol.Schema({
+        vol.Required("id", description="Unikt ID på bufferposten"): str,
+        vol.Optional("status"): vol.In(list(BUFFER_STATUSES)),
+        vol.Optional("reason"): str,
+        vol.Optional("quantity"): vol.Coerce(int),
+        vol.Optional("package_size"): vol.Coerce(float),
+        vol.Optional("unit"): str,
+        vol.Optional("store"): str,
+        vol.Optional("product_id"): vol.Coerce(int),
+        vol.Optional("purchase_from"): str,
+        vol.Optional("purchase_by"): str,
+        vol.Optional("meal"): str,
+        vol.Optional("meal_date"): str,
+    })
+
+    async def async_call(self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext) -> dict[str, Any]:
+        args = dict(tool_input.tool_args)
+        item_id = str(args.pop("id"))
+        try:
+            updated = await get_buffer_manager(hass).async_update_item(item_id, args)
+        except Exception as err:
+            return {"status": "error", "message": str(err)}
+        if not updated:
+            return {"status": "error", "message": f"Bufferpost '{item_id}' ikke fundet."}
+        invalidate_briefing_cache()
+        return {"status": "success", "item": updated}
+
+
+class FjernIndkoebspostTool(llm.Tool):
+    """Tool to remove an item from the shopping buffer."""
+
+    integration = DOMAIN
+    name = "fjernIndkoebspost"
+    description = "Sletter en varepost permanent fra den vedvarende indkøbsbuffer ud fra dens ID."
+    parameters = vol.Schema({vol.Required("id", description="Unikt ID på bufferposten"): str})
+
+    async def async_call(self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext) -> dict[str, Any]:
+        ok = await get_buffer_manager(hass).async_remove_item(str(tool_input.tool_args["id"]))
+        if ok:
+            invalidate_briefing_cache()
+        return {"status": "success" if ok else "error", "removed": ok}
+
+
+class AktiverUdskudteIndkoebTool(llm.Tool):
+    """Tool to activate deferred purchases whose purchase_from date has arrived and verify on REMA."""
+
+    integration = DOMAIN
+    name = "aktiverUdskudteIndkoeb"
+    description = (
+        "Aktiverer udskudte indkøb ('deferred') hvor indkøbsdatoen er nået, sender dem til REMA 1000 med "
+        "produktmatch og read-back verifikation, og opdaterer kun status til 'active' hvis varen er verificeret."
+    )
+    parameters = vol.Schema({
+        vol.Optional("up_to_date", description="Aktivér poster med purchase_from <= denne dato (YYYY-MM-DD, standard i morgen)."): str,
+        vol.Optional("item_ids", description="Valgfri liste over specifikke buffer-ID'er der skal aktiveres."): [str],
+        vol.Optional("on_unmatched", description="'skip' (standard) eller 'free_text'", default="skip"): vol.In(["skip", "free_text"]),
+    })
+
+    async def async_call(self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext) -> dict[str, Any]:
+        args = tool_input.tool_args
+        res = await get_buffer_manager(hass).async_activate_deferred(
+            up_to_date=args.get("up_to_date"),
+            item_ids=args.get("item_ids"),
+            on_unmatched=str(args.get("on_unmatched") or "skip"),
+        )
+        invalidate_briefing_cache()
+        return res
+
+
+class HentFryserlagerTool(llm.Tool):
+    """Tool to inspect the persistent freezer inventory, reservations, thawing tasks, and capacity."""
+
+    integration = DOMAIN
+    name = "hentFryserlager"
+    description = (
+        "Henter familiens vedvarende fryserlager, aktive reservationer, kommende optøningsopgaver og frysekapacitet."
+    )
+    parameters = vol.Schema({
+        vol.Optional("status", description="Filtrér på status (available/reserved/partially_consumed/consumed)."): str,
+        vol.Optional("include_consumed", description="Medtag opbrugte varer (standard false).", default=False): bool,
+    })
+
+    async def async_call(self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext) -> dict[str, Any]:
+        args = tool_input.tool_args
+        mgr = get_freezer_manager(hass)
+        items = mgr.list_items(
+            status=args.get("status"),
+            include_consumed=bool(args.get("include_consumed", False)),
+        )
+        return {
+            "status": "success",
+            "capacity": mgr.capacity,
+            "count": len(items),
+            "items": items,
+            "upcoming_thaw_tasks": mgr.get_upcoming_thaw_tasks(),
+        }
+
+
+class OpretFryservareTool(llm.Tool):
+    """Tool to add an item to the persistent freezer inventory."""
+
+    integration = DOMAIN
+    name = "opretFryservare"
+    description = "Opretter en ny vare eller ret i familiens vedvarende fryserlager."
+    parameters = vol.Schema({
+        vol.Required("name", description="Navn på vare/ret i fryseren"): str,
+        vol.Required("quantity", description="Mængde (tal)"): vol.Coerce(float),
+        vol.Optional("unit", description="Enhed (g, kg, stk, portioner, bakker)", default="stk"): str,
+        vol.Optional("portions", description="Antal portioner hvis relevant"): vol.Coerce(int),
+        vol.Optional("frozen_date", description="Nedfrysingsdato (YYYY-MM-DD)"): str,
+        vol.Optional("best_before", description="Bedst før-dato (YYYY-MM-DD)"): str,
+        vol.Optional("notes", description="Valgfri note"): str,
+    })
+
+    async def async_call(self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext) -> dict[str, Any]:
+        try:
+            item = await get_freezer_manager(hass).async_create_item(dict(tool_input.tool_args))
+        except Exception as err:
+            return {"status": "error", "message": str(err)}
+        invalidate_briefing_cache()
+        return {"status": "success", "item": item}
+
+
+class OpdaterFryservareTool(llm.Tool):
+    """Tool to update an existing freezer inventory item."""
+
+    integration = DOMAIN
+    name = "opdaterFryservare"
+    description = "Opdaterer metadata, mængde, datoer eller status på en eksisterende fryservare."
+    parameters = vol.Schema({
+        vol.Required("id", description="Fryservarens unikke ID"): str,
+        vol.Optional("name"): str,
+        vol.Optional("quantity"): vol.Coerce(float),
+        vol.Optional("unit"): str,
+        vol.Optional("portions"): vol.Coerce(int),
+        vol.Optional("best_before"): str,
+        vol.Optional("status"): vol.In(list(FREEZER_STATUSES)),
+        vol.Optional("reserved_for"): str,
+        vol.Optional("planned_use_date"): str,
+        vol.Optional("planned_thaw_date"): str,
+        vol.Optional("notes"): str,
+    })
+
+    async def async_call(self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext) -> dict[str, Any]:
+        args = dict(tool_input.tool_args)
+        item_id = str(args.pop("id"))
+        try:
+            updated = await get_freezer_manager(hass).async_update_item(item_id, args)
+        except Exception as err:
+            return {"status": "error", "message": str(err)}
+        if not updated:
+            return {"status": "error", "message": f"Fryservare '{item_id}' ikke fundet."}
+        invalidate_briefing_cache()
+        return {"status": "success", "item": updated}
+
+
+class ReserverFryservareTool(llm.Tool):
+    """Tool to reserve a freezer item for a specific planned meal (prevents double-booking)."""
+
+    integration = DOMAIN
+    name = "reserverFryservare"
+    description = (
+        "Reserverer en fryservare til en bestemt ret og dato, så den ikke dobbeltbookes. "
+        "Beregner automatisk optøningsdato dagen før, hvis planned_thaw_date ikke angives."
+    )
+    parameters = vol.Schema({
+        vol.Required("id", description="Fryservarens unikke ID"): str,
+        vol.Required("meal", description="Ret den reserveres til"): str,
+        vol.Optional("planned_use_date", description="Planlagt anvendelsesdato (YYYY-MM-DD)"): str,
+        vol.Optional("planned_thaw_date", description="Planlagt optøningsdato (YYYY-MM-DD)"): str,
+    })
+
+    async def async_call(self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext) -> dict[str, Any]:
+        args = tool_input.tool_args
+        try:
+            item = await get_freezer_manager(hass).async_reserve_item(
+                str(args["id"]),
+                str(args["meal"]),
+                planned_use_date=args.get("planned_use_date"),
+                planned_thaw_date=args.get("planned_thaw_date"),
+            )
+        except Exception as err:
+            return {"status": "error", "message": str(err)}
+        invalidate_briefing_cache()
+        return {"status": "success", "item": item}
+
+
+class RegistrerForbrugTool(llm.Tool):
+    """Tool to deduct confirmed consumption from freezer stock (supports partial consumption)."""
+
+    integration = DOMAIN
+    name = "registrerForbrug"
+    description = (
+        "Nedskriver fryserlageret efter bekræftet forbrug (understøtter delvist forbrug via consumed_quantity eller consumed_portions)."
+    )
+    parameters = vol.Schema({
+        vol.Required("id", description="Fryservarens unikke ID"): str,
+        vol.Optional("consumed_quantity", description="Forbrugt mængde (udelad for fuldt forbrug)"): vol.Coerce(float),
+        vol.Optional("consumed_portions", description="Forbrugte portioner"): vol.Coerce(int),
+    })
+
+    async def async_call(self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext) -> dict[str, Any]:
+        args = tool_input.tool_args
+        try:
+            item = await get_freezer_manager(hass).async_register_consumption(
+                str(args["id"]),
+                consumed_quantity=args.get("consumed_quantity"),
+                consumed_portions=args.get("consumed_portions"),
+            )
+        except Exception as err:
+            return {"status": "error", "message": str(err)}
+        invalidate_briefing_cache()
+        return {"status": "success", "item": item}
+
+
+class SaetFrysekapacitetTool(llm.Tool):
+    """Tool to set the household freezer capacity level."""
+
+    integration = DOMAIN
+    name = "saetFrysekapacitet"
+    description = "Sætter familiens aktuelle frysekapacitet: 'available', 'limited' eller 'full'."
+    parameters = vol.Schema({
+        vol.Required("capacity", description="Kapacitetsniveau"): vol.In(list(FREEZER_CAPACITIES)),
+    })
+
+    async def async_call(self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext) -> dict[str, Any]:
+        try:
+            res = await get_freezer_manager(hass).async_set_capacity(str(tool_input.tool_args["capacity"]))
+        except Exception as err:
+            return {"status": "error", "message": str(err)}
+        invalidate_briefing_cache()
+        return {"status": "success", **res}
+
+
 class MadplanLlmApi(llm.API):
     """LLM API exposing only the family's Madplan & REMA 1000 toolset."""
 
@@ -582,17 +924,13 @@ class MadplanLlmApi(llm.API):
     ) -> llm.APIInstance:
         """Return the API instance with all Madplan and Cookbook tools."""
         prompt = (
-            "Du er familiens personlige madplan-, indkøbs- og kogebogsassistent. "
-            "Brug 'hentUgensBriefing' til at hente ugens kalendervagter, favoritter, sæson, radar, tilbud, gemte uge-opskrifter og sæsonfiltreret kogebogsinspiration. "
-            "Brug 'hentRemaIndkobsliste' til at se hvad der aktuelt står på REMA 1000 indkøbslisten (inkl. uid og antal). "
-            "Brug 'soegRemaProdukter' til at søge i REMA 1000 varekataloget uden at lægge noget på listen. "
-            "Brug 'tilfojVarerTilRema' til at lægge godkendte varer i REMA 1000 indkøbslisten med automatisk matchning, mængde-parsing og read-back verifikation (brug evt. strukturerede objekter eller product_id/force_free_text). "
-            "Brug 'opdaterRemaVare' til at rette antal/status på en eksisterende varelinje og 'fjernFraRemaIndkobsliste' til at fjerne forkerte eller uønskede linjer. "
-            "Brug 'gemOpskrift' (eller 'gemIOpskriftsbog') til at gemme nye opskrifter i familiens permanente kogebog og udfyld altid de 4 faste facetter: "
-            f"protein ({', '.join(PROTEIN_OPTIONS)}), rettype ({', '.join(RETTYPE_OPTIONS)}), saeson ({', '.join(SAESON_OPTIONS)}), egenskaber ({', '.join(EGENSKAB_OPTIONS)}) samt frie søgetags. "
-            "Brug 'opdaterOpskrift' til at opdatere eksisterende opskrifter uden at skabe dubletter. "
-            "Brug 'rateOpskrift' til at give en opskrift 1-5 stjerner og tilføje noter. "
-            "Brug 'hentKogebog' (eller 'hentOpskriftsbog') med facetfiltre til at søge eller filtrere i kogebogen. "
+            "Du er familiens personlige madplan-, indkøbs-, fryser- og kogebogsassistent. "
+            "Brug 'hentUgensBriefing' til at hente kalendervagter, favoritter, sæson, radar, tilbud, indkøbsbuffer, fryserlager, frysekapacitet og kogebogsinspiration. "
+            "Brug 'hentRemaIndkobsliste', 'soegRemaProdukter', 'tilfojVarerTilRema', 'opdaterRemaVare' og 'fjernFraRemaIndkobsliste' til sikker REMA-styring med read-back verifikation. "
+            "Brug 'hentIndkoebsbuffer', 'opretIndkoebspost', 'opdaterIndkoebspost', 'fjernIndkoebspost' og 'aktiverUdskudteIndkoeb' til udskudte, manglende og fejlede varer. "
+            "Brug 'hentFryserlager', 'opretFryservare', 'opdaterFryservare', 'reserverFryservare', 'registrerForbrug' og 'saetFrysekapacitet' til fryserstyring og reservationer. "
+            "Brug 'gemOpskrift', 'opdaterOpskrift', 'rateOpskrift' og 'hentKogebog' til familiens kogebog. "
+            f"Facetter: protein ({', '.join(PROTEIN_OPTIONS)}), rettype ({', '.join(RETTYPE_OPTIONS)}), saeson ({', '.join(SAESON_OPTIONS)}), egenskaber ({', '.join(EGENSKAB_OPTIONS)}). "
             "Husk altid at give brugeren det direkte HTML-link ('url') når en opskrift gemmes eller planlægges!"
         )
         tools = [
@@ -602,6 +940,17 @@ class MadplanLlmApi(llm.API):
             TilfojVarerTilRemaTool(),
             OpdaterRemaVareTool(),
             FjernFraRemaIndkobslisteTool(),
+            HentIndkoebsbufferTool(),
+            OpretIndkoebspostTool(),
+            OpdaterIndkoebspostTool(),
+            FjernIndkoebspostTool(),
+            AktiverUdskudteIndkoebTool(),
+            HentFryserlagerTool(),
+            OpretFryservareTool(),
+            OpdaterFryservareTool(),
+            ReserverFryservareTool(),
+            RegistrerForbrugTool(),
+            SaetFrysekapacitetTool(),
             GemUgensOpskrifterTool(),
             GemIOpskriftsbogTool(),
             GemOpskriftTool(),
