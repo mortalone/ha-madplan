@@ -27,6 +27,13 @@ from .cookbook import (
     filter_recipes,
 )
 from .recipes import async_save_recipes
+from .rema import (
+    async_add_verified_items,
+    async_get_shopping_list_items,
+    async_remove_rema_items,
+    async_search_rema_products,
+    async_update_rema_item,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -70,7 +77,7 @@ class HentRemaIndkobslisteTool(llm.Tool):
     name = "hentRemaIndkobsliste"
     description = (
         "Henter den aktuelle live REMA 1000 indkøbsliste fra Home Assistant (Middagsro). "
-        "Viser både varer der mangler at blive købt (aktive på listen) og varer der allerede er streget ud / købt."
+        "Viser både aktive varer (med uid, antal og beskrivelse) og varer der allerede er streget ud / købt."
     )
     parameters = vol.Schema({})
 
@@ -81,28 +88,22 @@ class HentRemaIndkobslisteTool(llm.Tool):
         llm_context: llm.LLMContext,
     ) -> dict[str, Any]:
         """Fetch and return the REMA grocery list."""
-        mangler = []
-        streget_ud = []
+        mangler: list[str] = []
+        streget_ud: list[str] = []
+        mangler_detaljer: list[dict[str, Any]] = []
+        streget_ud_detaljer: list[dict[str, Any]] = []
         try:
-            todo_res = await hass.services.async_call(
-                "todo",
-                "get_items",
-                {"status": ["needs_action", "completed"]},
-                target={"entity_id": "todo.middagsro_indkobsliste"},
-                blocking=True,
-                return_response=True,
-            )
-            if isinstance(todo_res, dict):
-                s_res = todo_res.get("service_response") or todo_res
-                items = s_res.get("todo.middagsro_indkobsliste", {}).get("items", [])
-                for item in items:
-                    summary = item.get("summary", "").strip()
-                    desc = item.get("description", "")
-                    entry = f"{summary} ({desc})" if desc else summary
-                    if item.get("status") == "completed":
-                        streget_ud.append(entry)
-                    else:
-                        mangler.append(entry)
+            items = await async_get_shopping_list_items(hass)
+            for item in items:
+                summary = item.get("summary", "").strip()
+                desc = item.get("description") or ""
+                entry = f"{summary} ({desc})" if desc else summary
+                if item.get("status") == "completed":
+                    streget_ud.append(entry)
+                    streget_ud_detaljer.append(item)
+                else:
+                    mangler.append(entry)
+                    mangler_detaljer.append(item)
         except Exception as err:
             _LOGGER.warning("Kunne ikke hente REMA indkøbsliste: %s", err)
             return {"status": "error", "message": str(err)}
@@ -111,24 +112,94 @@ class HentRemaIndkobslisteTool(llm.Tool):
             "status": "success",
             "antal_mangler": len(mangler),
             "mangler_at_kobe": mangler,
+            "mangler_detaljer": mangler_detaljer,
             "allerede_streget_ud": streget_ud,
+            "streget_ud_detaljer": streget_ud_detaljer,
+        }
+
+
+class SoegRemaProdukterTool(llm.Tool):
+    """Tool to search the live REMA 1000 catalog without adding anything to the list."""
+
+    integration = DOMAIN
+    name = "soegRemaProdukter"
+    description = (
+        "Søger i det aktuelle REMA 1000 varekatalog uden at lægge noget på indkøbslisten. "
+        "Returnerer produkt-ID, navn, pakningsstørrelse, kategori og pris."
+    )
+    parameters = vol.Schema({
+        vol.Required(
+            "query",
+            description="Søgeord til REMA 1000 kataloget, f.eks. 'kartofler i glas' eller 'julemedister'",
+        ): str,
+        vol.Optional(
+            "limit",
+            description="Maksimalt antal resultater (standard 10, max 25).",
+            default=10,
+        ): vol.All(vol.Coerce(int), vol.Range(min=1, max=25)),
+    })
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> dict[str, Any]:
+        """Search REMA 1000 catalog products."""
+        query = str(tool_input.tool_args.get("query", "")).strip()
+        limit = int(tool_input.tool_args.get("limit", 10))
+        try:
+            products = await async_search_rema_products(hass, query, limit=limit)
+        except Exception as err:
+            _LOGGER.warning("Fejl ved REMA produktsøgning '%s': %s", query, err)
+            return {"status": "error", "message": str(err)}
+
+        compact = [
+            {
+                "id": p.get("id"),
+                "name": p.get("name"),
+                "underline": p.get("underline"),
+                "category": p.get("category"),
+                "department": p.get("department"),
+                "price": p.get("price"),
+                "normal_price": p.get("normal_price"),
+                "is_advertised": p.get("is_advertised"),
+                "is_organic": p.get("is_organic"),
+            }
+            for p in products
+        ]
+        return {
+            "status": "success",
+            "query": query,
+            "count": len(compact),
+            "products": compact,
         }
 
 
 class TilfojVarerTilRemaTool(llm.Tool):
-    """Tool to add approved items directly to the shared REMA 1000 grocery list."""
+    """Tool to add approved items directly to the shared REMA 1000 grocery list with verification."""
 
     integration = DOMAIN
     name = "tilfojVarerTilRema"
     description = (
-        "Lægger godkendte varer og butiksnoter direkte i familiens fælles REMA 1000 indkøbsliste "
-        "i Home Assistant (Middagsro). Kan samtidig gemme ugens detaljerede opskrifter og madlavningsguides."
+        "Lægger godkendte varer i REMA 1000 indkøbslisten med automatisk katalogmatchning, "
+        "mængde-parsing og read-back verifikation. Understøtter både tekststrenge og strukturerede objekter "
+        "(med name, brand, quantity, package_size, package_unit, product_id eller force_free_text). "
+        "Usikre matches tilføjes IKKE automatisk medmindre on_unmatched='free_text' vælges."
     )
     parameters = vol.Schema({
         vol.Required(
             "items",
-            description="Liste over varenavne eller butiksnoter der skal lægges på indkøbslisten, f.eks. ['Arla Skummetmælk 0,1%', 'Lurpak Smør Saltet']",
-        ): [str],
+            description=(
+                "Liste over varer (tekststrenge som 'Piskefløde 36% – 3 x 500 ml' eller strukturerede objekter "
+                "{name, brand, quantity, package_size, package_unit, product_id, force_free_text})."
+            ),
+        ): list,
+        vol.Optional(
+            "on_unmatched",
+            description="Hvad der skal ske ved usikre matches: 'skip' (standard - afvis og returnér kandidater) eller 'free_text' (læg ind som ren tekstvare).",
+            default="skip",
+        ): vol.In(["skip", "free_text"]),
         vol.Optional(
             "opskrifter",
             description="Valgfrit: Liste over ugens detaljerede opskrifter, ingredienser og tilberedningsguides.",
@@ -141,41 +212,119 @@ class TilfojVarerTilRemaTool(llm.Tool):
         tool_input: llm.ToolInput,
         llm_context: llm.LLMContext,
     ) -> dict[str, Any]:
-        """Execute the tool and add items to the REMA list."""
+        """Execute the tool, match/add items safely, and verify via read-back."""
         items = tool_input.tool_args.get("items", [])
         if not isinstance(items, list):
             items = [items]
+
+        on_unmatched = str(tool_input.tool_args.get("on_unmatched") or "skip")
+        if on_unmatched not in ("skip", "free_text"):
+            on_unmatched = "skip"
 
         opskrifter = tool_input.tool_args.get("opskrifter")
         if opskrifter and isinstance(opskrifter, list):
             await async_save_recipes(hass, opskrifter)
 
-        added_count = 0
-        for item in items:
-            item_str = str(item).strip()
-            if not item_str:
-                continue
-            await hass.services.async_call(
-                "todo",
-                "add_item",
-                {"entity_id": "todo.middagsro_indkobsliste", "item": item_str},
-                blocking=True,
-            )
-            added_count += 1
+        try:
+            res = await async_add_verified_items(hass, items, on_unmatched=on_unmatched)
+        except Exception as err:
+            _LOGGER.warning("Fejl ved tilføjelse til REMA indkøbsliste: %s", err)
+            return {"status": "error", "message": str(err)}
 
-        if added_count > 0 or opskrifter:
+        if res.get("verified_count", 0) > 0 or opskrifter:
             invalidate_briefing_cache()
 
-        msg = f"{added_count} varer er lagt i REMA 1000 appen."
+        msg = (
+            f"{res['verified_count']} af {res['requested_count']} varer er verificeret på REMA 1000 indkøbslisten."
+        )
+        if res.get("failed_count", 0) > 0:
+            msg += f" {res['failed_count']} varer blev ikke automatisk tilføjet (se 'results')."
         if opskrifter:
             msg += f" {len(opskrifter)} opskrifter er gemt i Home Assistant."
 
-        return {
-            "status": "success",
-            "count": added_count,
-            "recipes_count": len(opskrifter) if opskrifter else 0,
-            "message": msg,
-        }
+        res["recipes_count"] = len(opskrifter) if opskrifter else 0
+        res["message"] = msg
+        return res
+
+
+class OpdaterRemaVareTool(llm.Tool):
+    """Tool to update quantity, status, or name on an existing REMA list line."""
+
+    integration = DOMAIN
+    name = "opdaterRemaVare"
+    description = (
+        "Ændrer antal, status ('needs_action' eller 'completed') eller navn på en eksisterende varelinje "
+        "på REMA 1000 indkøbslisten ud fra 'uid' (fra hentRemaIndkobsliste) eller eksakt 'match_name'. "
+        "Sætter du amount <= 0, slettes varelinjen."
+    )
+    parameters = vol.Schema({
+        vol.Optional("uid", description="Varelinjens unikke uid fra hentRemaIndkobsliste."): str,
+        vol.Optional("match_name", description="Varenavn hvis uid ikke kendes."): str,
+        vol.Optional("amount", description="Nyt antal (heltal; <= 0 sletter linjen)."): vol.Coerce(int),
+        vol.Optional("status", description="Ny status: 'needs_action' eller 'completed'."): vol.In(
+            ["needs_action", "completed"]
+        ),
+        vol.Optional("rename", description="Nyt navn (kun for fritekst-varer)."): str,
+    })
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> dict[str, Any]:
+        """Update an existing REMA grocery list item and verify."""
+        args = tool_input.tool_args
+        try:
+            res = await async_update_rema_item(
+                hass,
+                uid=args.get("uid"),
+                match_name=args.get("match_name"),
+                amount=args.get("amount"),
+                status=args.get("status"),
+                rename=args.get("rename"),
+            )
+        except Exception as err:
+            _LOGGER.warning("Fejl ved opdatering af REMA vare: %s", err)
+            return {"status": "error", "message": str(err)}
+        invalidate_briefing_cache()
+        return res
+
+
+class FjernFraRemaIndkobslisteTool(llm.Tool):
+    """Tool to remove specific item lines from the REMA 1000 shopping list."""
+
+    integration = DOMAIN
+    name = "fjernFraRemaIndkobsliste"
+    description = (
+        "Fjerner specifikke varelinjer fra REMA 1000 indkøbslisten ud fra 'uids' (anbefalet) eller 'names' "
+        "og verificerer sletningen bagefter."
+    )
+    parameters = vol.Schema({
+        vol.Optional("uids", description="Liste over uid'er fra hentRemaIndkobsliste der skal slettes."): [str],
+        vol.Optional("names", description="Liste over eksakte varenavne der skal slettes."): [str],
+    })
+
+    async def async_call(
+        self,
+        hass: HomeAssistant,
+        tool_input: llm.ToolInput,
+        llm_context: llm.LLMContext,
+    ) -> dict[str, Any]:
+        """Remove items from the REMA shopping list."""
+        args = tool_input.tool_args
+        try:
+            res = await async_remove_rema_items(
+                hass,
+                uids=args.get("uids"),
+                names=args.get("names"),
+            )
+        except Exception as err:
+            _LOGGER.warning("Fejl ved sletning fra REMA indkøbsliste: %s", err)
+            return {"status": "error", "message": str(err)}
+        if res.get("removed_count", 0) > 0:
+            invalidate_briefing_cache()
+        return res
 
 
 class GemUgensOpskrifterTool(llm.Tool):
@@ -435,8 +584,10 @@ class MadplanLlmApi(llm.API):
         prompt = (
             "Du er familiens personlige madplan-, indkøbs- og kogebogsassistent. "
             "Brug 'hentUgensBriefing' til at hente ugens kalendervagter, favoritter, sæson, radar, tilbud, gemte uge-opskrifter og sæsonfiltreret kogebogsinspiration. "
-            "Brug 'hentRemaIndkobsliste' til at se hvad der aktuelt står på REMA 1000 indkøbslisten. "
-            "Brug 'tilfojVarerTilRema' til at lægge godkendte varer direkte i familiens REMA 1000 indkøbsliste og gemme ugens opskrifter. "
+            "Brug 'hentRemaIndkobsliste' til at se hvad der aktuelt står på REMA 1000 indkøbslisten (inkl. uid og antal). "
+            "Brug 'soegRemaProdukter' til at søge i REMA 1000 varekataloget uden at lægge noget på listen. "
+            "Brug 'tilfojVarerTilRema' til at lægge godkendte varer i REMA 1000 indkøbslisten med automatisk matchning, mængde-parsing og read-back verifikation (brug evt. strukturerede objekter eller product_id/force_free_text). "
+            "Brug 'opdaterRemaVare' til at rette antal/status på en eksisterende varelinje og 'fjernFraRemaIndkobsliste' til at fjerne forkerte eller uønskede linjer. "
             "Brug 'gemOpskrift' (eller 'gemIOpskriftsbog') til at gemme nye opskrifter i familiens permanente kogebog og udfyld altid de 4 faste facetter: "
             f"protein ({', '.join(PROTEIN_OPTIONS)}), rettype ({', '.join(RETTYPE_OPTIONS)}), saeson ({', '.join(SAESON_OPTIONS)}), egenskaber ({', '.join(EGENSKAB_OPTIONS)}) samt frie søgetags. "
             "Brug 'opdaterOpskrift' til at opdatere eksisterende opskrifter uden at skabe dubletter. "
@@ -447,7 +598,10 @@ class MadplanLlmApi(llm.API):
         tools = [
             HentUgensBriefingTool(),
             HentRemaIndkobslisteTool(),
+            SoegRemaProdukterTool(),
             TilfojVarerTilRemaTool(),
+            OpdaterRemaVareTool(),
+            FjernFraRemaIndkobslisteTool(),
             GemUgensOpskrifterTool(),
             GemIOpskriftsbogTool(),
             GemOpskriftTool(),
