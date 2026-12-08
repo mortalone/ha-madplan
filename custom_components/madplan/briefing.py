@@ -559,8 +559,11 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
     # 7. Fetch Google Docs meal plan & full history from coordinator / sensor
     doc_state = hass.states.get("sensor.madplan_dagens_ret")
     coordinator = None
-    if DOMAIN in hass.data and hass.data[DOMAIN]:
-        coordinator = next(iter(hass.data[DOMAIN].values()), None)
+    if DOMAIN in hass.data and isinstance(hass.data[DOMAIN], dict):
+        for val in hass.data[DOMAIN].values():
+            if hasattr(val, "data") and hasattr(val, "async_request_refresh"):
+                coordinator = val
+                break
 
     history_preview = ""
     persistent_history = {}
