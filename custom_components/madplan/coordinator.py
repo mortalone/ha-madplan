@@ -502,10 +502,30 @@ class MadplanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         dagens_opskrift: dict[str, Any] | None = None
         try:
             recipes_data = await async_get_stored_recipes(self.hass)
-            ugens_opskrifter = recipes_data.get("current_week", {}).get("opskrifter", [])
+            cw = recipes_data.get("current_week", {})
+            ugens_opskrifter = cw.get("opskrifter", [])
+            if cw.get("uge") == week_number and ugens_opskrifter:
+                by_day = {
+                    str(r.get("dag") or "").strip().lower(): r
+                    for r in ugens_opskrifter
+                    if isinstance(r, dict) and r.get("dag")
+                }
+                for item in ugens_madplan or []:
+                    if not item.get("er_planlagt"):
+                        dag_key = str(item.get("dag") or "").strip().lower()
+                        rec = by_day.get(dag_key)
+                        if rec and (rec.get("ret") or rec.get("titel")):
+                            item["ret"] = rec.get("ret") or rec.get("titel")
+                            item["kok"] = rec.get("kok") or item.get("kok") or "Far / Mor"
+                            item["note"] = rec.get("note") or item.get("note") or ""
+                            item["er_planlagt"] = True
             dagens_opskrift = get_todays_recipe_from_data(
                 recipes_data, today_dt=now, dish_name_hint=dagens_ret
             )
+            if (not dagens_ret or dagens_ret in ["Ikke fundet", "Ikke planlagt"]) and dagens_opskrift:
+                dagens_ret = dagens_opskrift.get("ret") or dagens_opskrift.get("titel") or dagens_ret
+                dagens_kok = dagens_opskrift.get("kok") or dagens_kok
+                dagens_note = dagens_opskrift.get("note") or dagens_note
         except Exception as r_err:
             _LOGGER.debug("Kunne ikke hente gemte opskrifter: %s", r_err)
 
