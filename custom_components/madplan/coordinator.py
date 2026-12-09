@@ -86,9 +86,22 @@ def parse_week_section(content: str) -> list[dict[str, Any]]:
             if m:
                 num = int(m.group(1))
                 num_matches[num - 1] = m.group(2).strip()
-        for idx, day_name in enumerate(days):
-            raw = num_matches.get(idx, "Ikke planlagt")
-            result.append({"dag": day_name, "raw": raw})
+        if num_matches:
+            for idx, day_name in enumerate(days):
+                raw = num_matches.get(idx, "Ikke planlagt")
+                result.append({"dag": day_name, "raw": raw})
+        else:
+            # 3. Fallback: plain unnumbered dish lines (e.g. under "Uge 50") -> map sequentially Mon..Sun
+            dish_lines = [
+                ln.strip()
+                for ln in lines
+                if ln.strip()
+                and not ln.strip().lower().startswith("http")
+                and not re.match(r"^(?:madplan|uge\s*\d+)\b", ln.strip(), re.IGNORECASE)
+            ]
+            for idx, day_name in enumerate(days):
+                raw = dish_lines[idx] if idx < len(dish_lines) else "Ikke planlagt"
+                result.append({"dag": day_name, "raw": raw})
 
     # Clean dish name and parse cook
     clean_result = []
@@ -431,6 +444,14 @@ class MadplanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Rens svar hvis nødvendigt
         if dagens_ret:
             dagens_ret = dagens_ret.strip().strip('"').strip("'")
+            if (
+                dagens_ret not in ["Ikke fundet", "Ikke planlagt", "Fejl ved AI analyse"]
+                and ugens_madplan
+                and len(ugens_madplan) > now.weekday()
+                and not ugens_madplan[now.weekday()].get("er_planlagt")
+            ):
+                ugens_madplan[now.weekday()]["ret"] = dagens_ret
+                ugens_madplan[now.weekday()]["er_planlagt"] = True
 
         # Synkroniser til input_text hjælper hvis konfigureret
         sync_target = self.sync_entity
