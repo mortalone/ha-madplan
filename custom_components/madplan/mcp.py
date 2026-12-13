@@ -36,6 +36,7 @@ from .rema import (
     async_search_rema_products,
     async_update_rema_item,
 )
+from .url_importer import async_import_recipe_from_url
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -907,6 +908,34 @@ class SaetFrysekapacitetTool(llm.Tool):
         return {"status": "success", **res}
 
 
+class ImporterOpskriftFraUrlTool(llm.Tool):
+    """Tool to extract a recipe from a Facebook Reel, social post, or recipe webpage URL."""
+
+    integration = DOMAIN
+    name = "importerOpskriftFraUrl"
+    description = (
+        "Henter og udtrækker opskriftstekst automatisk fra en URL (f.eks. Facebook Reel/Short, "
+        "opskriftsside med JSON-LD eller madblog), så brugeren slipper for at tage mange screenshots. "
+        "Returnerer udtrukket titel, ingredienser og fremgangsmåde (eller gemmer automatisk hvis auto_save=true)."
+    )
+    parameters = vol.Schema({
+        vol.Required("url", description="Link til opskriften, f.eks. https://www.facebook.com/reel/..."): str,
+        vol.Optional("auto_save", description="Hvis true, oversættes og gemmes opskriften automatisk i kogebogen via HA AI Task.", default=False): bool,
+    })
+
+    async def async_call(self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext) -> dict[str, Any]:
+        url = str(tool_input.tool_args.get("url") or "").strip()
+        auto_save = bool(tool_input.tool_args.get("auto_save", False))
+        try:
+            res = await async_import_recipe_from_url(hass, url, auto_save=auto_save)
+        except Exception as err:
+            _LOGGER.warning("Fejl ved URL-opskriftsudtræk (%s): %s", url, err)
+            return {"status": "error", "url": url, "message": str(err)}
+        if res.get("saved_recipe"):
+            invalidate_briefing_cache()
+        return res
+
+
 class MadplanLlmApi(llm.API):
     """LLM API exposing only the family's Madplan & REMA 1000 toolset."""
 
@@ -929,7 +958,7 @@ class MadplanLlmApi(llm.API):
             "Brug 'hentRemaIndkobsliste', 'soegRemaProdukter', 'tilfojVarerTilRema', 'opdaterRemaVare' og 'fjernFraRemaIndkobsliste' til sikker REMA-styring med read-back verifikation. "
             "Brug 'hentIndkoebsbuffer', 'opretIndkoebspost', 'opdaterIndkoebspost', 'fjernIndkoebspost' og 'aktiverUdskudteIndkoeb' til udskudte, manglende og fejlede varer. "
             "Brug 'hentFryserlager', 'opretFryservare', 'opdaterFryservare', 'reserverFryservare', 'registrerForbrug' og 'saetFrysekapacitet' til fryserstyring og reservationer. "
-            "Brug 'gemOpskrift', 'opdaterOpskrift', 'rateOpskrift' og 'hentKogebog' til familiens kogebog. "
+            "Brug 'importerOpskriftFraUrl' når brugeren sender et link (f.eks. Facebook Reel/Short eller opskriftsside), og 'gemOpskrift', 'opdaterOpskrift', 'rateOpskrift', 'hentKogebog' til familiens kogebog. "
             f"Facetter: protein ({', '.join(PROTEIN_OPTIONS)}), rettype ({', '.join(RETTYPE_OPTIONS)}), saeson ({', '.join(SAESON_OPTIONS)}), egenskaber ({', '.join(EGENSKAB_OPTIONS)}). "
             "Husk altid at give brugeren det direkte HTML-link ('url') når en opskrift gemmes eller planlægges!"
         )
@@ -951,6 +980,7 @@ class MadplanLlmApi(llm.API):
             ReserverFryservareTool(),
             RegistrerForbrugTool(),
             SaetFrysekapacitetTool(),
+            ImporterOpskriftFraUrlTool(),
             GemUgensOpskrifterTool(),
             GemIOpskriftsbogTool(),
             GemOpskriftTool(),
