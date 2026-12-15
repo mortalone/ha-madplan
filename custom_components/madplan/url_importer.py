@@ -193,18 +193,63 @@ async def async_fetch_url_recipe_text(url: str, timeout_seconds: int = 20) -> di
     return extracted
 
 
+_RE_URL = re.compile(r"https?://[^\s<>\"')]+", re.IGNORECASE)
+_SOCIAL_HOSTS = (
+    "facebook.com",
+    "fb.com",
+    "fb.watch",
+    "fbcdn.net",
+    "instagram.com",
+    "tiktok.com",
+    "youtube.com",
+    "youtu.be",
+)
+
+
+def find_external_recipe_urls(text: str) -> list[str]:
+    """Extract non-social external URLs mentioned inside a post/caption."""
+    found: list[str] = []
+    for m in _RE_URL.finditer(text or ""):
+        u = m.group(0).rstrip(".,;:!?")
+        lower = u.lower()
+        if any(host in lower for host in _SOCIAL_HOSTS):
+            continue
+        if u not in found:
+            found.append(u)
+    return found
+
+
+def _looks_complete(text: str) -> bool:
+    has_ingredients_hint = any(
+        k in text.lower()
+        for k in ("ingredienser", "ingredients", "tbsp", "tsp", "cups", "gram", " g ", " ml ", " spsk", " tsk")
+    )
+    return bool(len(text) >= 180 and has_ingredients_hint)
+
+
 async def async_import_recipe_from_url(
     hass: Any,
     url: str,
     auto_save: bool = False,
     ai_entity: str = DEFAULT_AI_ENTITY,
 ) -> dict[str, Any]:
-    """Extract recipe text from URL; optionally parse to Danish & save to cookbook via AI Task."""
+    """Extract recipe text from URL; follows external recipe links in captions if incomplete."""
     extracted = await async_fetch_url_recipe_text(url)
     text = extracted.get("extracted_text", "")
-    has_ingredients_hint = any(
-        k in text.lower() for k in ("ingredienser", "ingredients", "tbsp", "tsp", "cups", "gram", " g ", " ml ", " spsk", " tsk")
-    )
+    referred_from: str | None = None
+
+    if not _looks_complete(text):
+        for ext_url in find_external_recipe_urls(text)[:2]:
+            try:
+                ext_extracted = await async_fetch_url_recipe_text(ext_url)
+                ext_text = ext_extracted.get("extracted_text", "")
+                if _looks_complete(ext_text) or len(ext_text) > len(text):
+                    referred_from = extracted.get("canonical_url") or url
+                    extracted = ext_extracted
+                    text = ext_text
+                    break
+            except Exception as err:
+                _LOGGER.debug("Kunne ikke følge eksternt opskriftslink %s: %s", ext_url, err)
 
     result: dict[str, Any] = {
         "status": "success",
@@ -212,13 +257,15 @@ async def async_import_recipe_from_url(
         "title": extracted.get("title"),
         "canonical_url": extracted.get("canonical_url"),
         "extracted_text": text,
-        "looks_complete": bool(len(text) >= 180 and has_ingredients_hint),
+        "looks_complete": _looks_complete(text),
     }
+    if referred_from:
+        result["referred_from"] = referred_from
 
     if not result["looks_complete"]:
         result["note"] = (
-            "Teksten ser kort eller afkortet ud (f.eks. hvis opskriften kun vises i selve videoen eller bag login). "
-            "Hvis ingredienser mangler, kan du kopiere 'Se mere'-teksten eller tage én kort skærmoptagelse."
+            "Teksten ser kort eller afkortet ud (Facebook-kommentarer kræver login og kan ikke læses automatisk). "
+            "Hvis opskriften ligger i kommentarsporet eller kun vises i videoen, så kopiér kommentaren eller linket derfra."
         )
 
     if auto_save and text:

@@ -93,6 +93,14 @@ Heat olive oil and sear chicken. | Even recipes" href="https://graph.facebook.co
         self.assertIn("400 g kylling", res["extracted_text"])
         self.assertIn("Steg kyllingen.", res["extracted_text"])
 
+    def test_find_external_recipe_urls_ignores_social(self) -> None:
+        text = (
+            "See video at https://www.facebook.com/reel/123 and "
+            "full recipe here: https://myfoodblog.dk/cremet-pasta/!"
+        )
+        urls = url_importer.find_external_recipe_urls(text)
+        self.assertEqual(urls, ["https://myfoodblog.dk/cremet-pasta/"])
+
 
 if __name__ == "__main__":
     unittest.main()
