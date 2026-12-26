@@ -52,7 +52,8 @@ class HentUgensBriefingTool(llm.Tool):
         "Henter ugens live briefing fra Home Assistant (Quinyx vagter for Jacob og Lotte, "
         "børnenes planer, helligdage, sæson, genkøbsradar for faste forbrugsvarer, "
         "familiens madregler og ugens bedste lokale tilbud). "
-        "Returneres lynhurtigt fra hukommelses-cache."
+        "Tjekker automatisk Google Docs live ved hver forespørgsel og dækker som standard "
+        "mindst 4 fulde uger frem (kan udvides op til 60 dage via 'dage_frem')."
     )
     parameters = vol.Schema({
         vol.Optional(
@@ -60,6 +61,11 @@ class HentUgensBriefingTool(llm.Tool):
             default=False,
             description="Valgfrit: Sæt til True hvis der ønskes frisk genindlæsning direkte fra eksterne kalendere frem for cachen.",
         ): bool,
+        vol.Optional(
+            "dage_frem",
+            default=28,
+            description="Valgfrit: Antal dage frem kalenderoversigten skal dække (standard 28 dage / 4 uger, min 7, max 60).",
+        ): vol.All(vol.Coerce(int), vol.Range(min=7, max=60)),
     })
 
     async def async_call(
@@ -70,7 +76,8 @@ class HentUgensBriefingTool(llm.Tool):
     ) -> dict[str, Any]:
         """Execute the tool and return the live briefing."""
         force = bool(tool_input.tool_args.get("force_refresh", False))
-        return await async_get_ugens_briefing(hass, force=force)
+        days_ahead = int(tool_input.tool_args.get("dage_frem", 28))
+        return await async_get_ugens_briefing(hass, force=force, days_ahead=days_ahead)
 
 
 class HentRemaIndkobslisteTool(llm.Tool):

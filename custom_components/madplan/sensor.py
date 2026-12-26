@@ -76,6 +76,10 @@ class MadplanDishSensor(CoordinatorEntity[MadplanCoordinator], SensorEntity):
             "naeste_uges_madplan": self.coordinator.data.get("naeste_uges_madplan"),
             "naeste_uge_nummer": self.coordinator.data.get("naeste_uge_nummer"),
             "sidst_opdateret": self.coordinator.data.get("sidst_opdateret"),
+            "google_doc_sidst_hentet": self.coordinator.data.get("google_doc_sidst_hentet"),
+            "google_doc_aendret_sidst": self.coordinator.data.get("google_doc_aendret_sidst"),
+            "google_doc_status": self.coordinator.data.get("google_doc_status"),
+            "refresh_reason": self.coordinator.data.get("refresh_reason"),
             "google_doc_url": self.coordinator.data.get("google_doc_url"),
             "preview": (self.coordinator.data.get("raw_text_preview") or "")[:200],
         }

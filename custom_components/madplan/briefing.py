@@ -19,14 +19,33 @@ _LOGGER = logging.getLogger(__name__)
 
 _CACHED_BRIEFING: dict[str, Any] | None = None
 _CACHE_TIMESTAMP: datetime.datetime | None = None
-_CACHE_TTL = datetime.timedelta(minutes=5)
+_CACHE_DAYS_AHEAD: int = 0
+_CACHE_TTL = datetime.timedelta(minutes=2)
 _FETCH_LOCK: asyncio.Lock | None = None
 
 
 def invalidate_briefing_cache() -> None:
     """Invalidate cache when items are modified."""
-    global _CACHE_TIMESTAMP
+    global _CACHE_TIMESTAMP, _CACHE_DAYS_AHEAD
     _CACHE_TIMESTAMP = None
+    _CACHE_DAYS_AHEAD = 0
+
+
+def compute_horizon_days(now: datetime.datetime, days_ahead: int = 28) -> int:
+    """Return horizon length (clamped 7..60), extended through Sunday of the last week."""
+    clamped = max(7, min(60, int(days_ahead)))
+    end_dt = now + datetime.timedelta(days=clamped - 1)
+    extra = 6 - end_dt.weekday()
+    return min(60, clamped + extra)
+
+
+def _find_coordinator(hass: HomeAssistant) -> Any | None:
+    """Locate the MadplanCoordinator instance inside hass.data."""
+    if DOMAIN in hass.data and isinstance(hass.data[DOMAIN], dict):
+        for val in hass.data[DOMAIN].values():
+            if hasattr(val, "data") and hasattr(val, "async_request_refresh"):
+                return val
+    return None
 
 CALENDARS = [
     "calendar.webcal_app_quinyx_com_webcal_id_0522d9330dd20f48274897f77cad1c13",
@@ -65,38 +84,85 @@ WEEKDAYS_DA = [
 
 
 async def async_get_ugens_briefing(
-    hass: HomeAssistant, force: bool = False
+    hass: HomeAssistant, force: bool = False, days_ahead: int = 28
 ) -> dict[str, Any]:
-    """Fetch calendar events, todo items, rules and offers with intelligent caching."""
-    global _CACHED_BRIEFING, _CACHE_TIMESTAMP, _FETCH_LOCK
+    """Fetch calendar events, todo items, rules, offers and live Google Doc with caching."""
+    global _CACHED_BRIEFING, _CACHE_TIMESTAMP, _CACHE_DAYS_AHEAD, _FETCH_LOCK
     now = datetime.datetime.now()
+    effective_days = compute_horizon_days(now, days_ahead)
 
-    if not force and _CACHED_BRIEFING is not None and _CACHE_TIMESTAMP is not None:
-        if now - _CACHE_TIMESTAMP < _CACHE_TTL:
-            res = dict(_CACHED_BRIEFING)
-            res["cached"] = True
+    coordinator = _find_coordinator(hass)
+    if coordinator and hasattr(coordinator, "async_refresh_google_doc"):
+        try:
+            doc_changed = await coordinator.async_refresh_google_doc(
+                reason="briefing_force" if force else "briefing_request"
+            )
+            if doc_changed:
+                force = True
+        except Exception as doc_err:
+            _LOGGER.warning("Kunne ikke tjekke Google Docs live ved briefing: %s", doc_err)
+
+    def _build_cache_response() -> dict[str, Any]:
+        res = dict(_CACHED_BRIEFING or {})
+        res["cached"] = True
+        if _CACHE_TIMESTAMP is not None:
             res["sidst_opdateret"] = _CACHE_TIMESTAMP.strftime("%H:%M:%S")
-            return res
+        cached_days = res.get("uge_oversigt") or []
+        if len(cached_days) > effective_days:
+            sliced = cached_days[:effective_days]
+            res["uge_oversigt"] = sliced
+            res["horisont_dage"] = len(sliced)
+            if sliced:
+                res["horisont_fra_dato"] = sliced[0].get("dato")
+                res["horisont_til_dato"] = sliced[-1].get("dato")
+        if coordinator and getattr(coordinator, "data", None):
+            gd = dict(res.get("google_docs_madplan") or {})
+            gd["google_doc_sidst_hentet"] = coordinator.data.get("google_doc_sidst_hentet")
+            gd["google_doc_aendret_sidst"] = coordinator.data.get("google_doc_aendret_sidst")
+            gd["google_doc_status"] = coordinator.data.get("google_doc_status")
+            res["google_docs_madplan"] = gd
+        return res
+
+    if (
+        not force
+        and _CACHED_BRIEFING is not None
+        and _CACHE_TIMESTAMP is not None
+        and _CACHE_DAYS_AHEAD >= effective_days
+    ):
+        if datetime.datetime.now() - _CACHE_TIMESTAMP < _CACHE_TTL:
+            return _build_cache_response()
 
     if _FETCH_LOCK is None:
         _FETCH_LOCK = asyncio.Lock()
 
     async with _FETCH_LOCK:
-        if not force and _CACHED_BRIEFING is not None and _CACHE_TIMESTAMP is not None:
+        if (
+            not force
+            and _CACHED_BRIEFING is not None
+            and _CACHE_TIMESTAMP is not None
+            and _CACHE_DAYS_AHEAD >= effective_days
+        ):
             if datetime.datetime.now() - _CACHE_TIMESTAMP < _CACHE_TTL:
-                return _CACHED_BRIEFING
+                return _build_cache_response()
 
-        _LOGGER.info("Opdaterer Madplan ugebriefing fra kalendere og REMA...")
-        briefing = await _build_ugens_briefing(hass)
+        _LOGGER.info(
+            "Opdaterer Madplan ugebriefing (%d dage frem) fra kalendere og REMA...",
+            effective_days,
+        )
+        briefing = await _build_ugens_briefing(hass, days_ahead=effective_days)
         _CACHED_BRIEFING = briefing
         _CACHE_TIMESTAMP = datetime.datetime.now()
+        _CACHE_DAYS_AHEAD = effective_days
         briefing["sidst_opdateret"] = _CACHE_TIMESTAMP.strftime("%H:%M:%S")
         return briefing
 
 
-async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
+async def _build_ugens_briefing(
+    hass: HomeAssistant, days_ahead: int = 28
+) -> dict[str, Any]:
     """Fetch calendar events, todo items, rules and offers, then build briefing."""
     now = datetime.datetime.now()
+    effective_days = compute_horizon_days(now, days_ahead)
     cur_m = now.month
 
     if cur_m in [12, 1, 2]:
@@ -122,13 +188,13 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
             "Husk faste efterårstraditioner som Mortensaften (and)."
         )
 
-    # 1. Fetch calendar events for next 14 days (covering full upcoming week)
+    # 1. Fetch calendar events covering the requested horizon (default 4 full weeks)
     cal_events_dict: dict[str, Any] = {}
     try:
         cal_res = await hass.services.async_call(
             "calendar",
             "get_events",
-            {"duration": {"days": 14}},
+            {"duration": {"days": effective_days + 1}},
             target={"entity_id": CALENDARS},
             blocking=True,
             return_response=True,
@@ -429,13 +495,12 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
         return False, "Fri / hjemme", "hjemme"
 
     days: list[dict[str, Any]] = []
-    days_to_end_of_next_week = (6 - now.weekday()) + 7
-    total_days = max(10, days_to_end_of_next_week + 1)
-    for i in range(0, total_days):
+    for i in range(0, effective_days):
         target_dt = now + datetime.timedelta(days=i)
         target_date = target_dt.strftime("%Y-%m-%d")
         target_md = target_dt.strftime("%m-%d")
         day_name = WEEKDAYS_DA[target_dt.weekday()]
+        day_week = target_dt.isocalendar().week
 
         ns_l_work, ns_l_desc, l_status = _analyze_parent_shift(l_events, target_date, "Toreby")
         ns_j_work, ns_j_desc, j_status = _analyze_parent_shift(j_events, target_date, "Sølyst")
@@ -543,6 +608,7 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
 
         days.append({
             "dato": target_date,
+            "uge": day_week,
             "ugedag": day_name,
             "lotte": ns_l_desc,
             "jacob": ns_j_desc,
@@ -558,21 +624,25 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
 
     # 7. Fetch Google Docs meal plan & full history from coordinator / sensor
     doc_state = hass.states.get("sensor.madplan_dagens_ret")
-    coordinator = None
-    if DOMAIN in hass.data and isinstance(hass.data[DOMAIN], dict):
-        for val in hass.data[DOMAIN].values():
-            if hasattr(val, "data") and hasattr(val, "async_request_refresh"):
-                coordinator = val
-                break
+    coordinator = _find_coordinator(hass)
 
     history_preview = ""
     persistent_history = {}
+    doc_last_fetched = None
+    doc_last_changed = None
+    doc_status = None
     if coordinator and coordinator.data:
         history_preview = coordinator.data.get("raw_text_preview", "")
         persistent_history = coordinator.data.get("persistent_history", {})
+        doc_last_fetched = coordinator.data.get("google_doc_sidst_hentet")
+        doc_last_changed = coordinator.data.get("google_doc_aendret_sidst")
+        doc_status = coordinator.data.get("google_doc_status")
     elif doc_state:
         history_preview = doc_state.attributes.get("preview", "")
         persistent_history = doc_state.attributes.get("persistent_history", {})
+        doc_last_fetched = doc_state.attributes.get("google_doc_sidst_hentet")
+        doc_last_changed = doc_state.attributes.get("google_doc_aendret_sidst")
+        doc_status = doc_state.attributes.get("google_doc_status")
 
     google_doc_data: dict[str, Any] = {}
     if doc_state:
@@ -586,6 +656,9 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
             "naeste_uge_nummer": attrs.get("naeste_uge_nummer"),
             "naeste_uges_madplan": attrs.get("naeste_uges_madplan", []),
             "google_doc_url": attrs.get("google_doc_url"),
+            "google_doc_sidst_hentet": doc_last_fetched,
+            "google_doc_aendret_sidst": doc_last_changed,
+            "google_doc_status": doc_status,
             "google_doc_raat_indhold": history_preview,
             "persistent_madhistorik": persistent_history,
         }
@@ -714,5 +787,8 @@ async def _build_ugens_briefing(hass: HomeAssistant) -> dict[str, Any]:
         "google_docs_madplan": google_doc_data,
         "historik_seneste_fire_uger": history_preview,
         "madplan_historik_og_dokument": history_preview,
+        "horisont_dage": len(days),
+        "horisont_fra_dato": days[0]["dato"] if days else None,
+        "horisont_til_dato": days[-1]["dato"] if days else None,
         "uge_oversigt": days,
     }

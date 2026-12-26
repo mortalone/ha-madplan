@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from datetime import datetime, timedelta
@@ -163,10 +164,24 @@ def get_week_plan(doc_text: str, target_week: int) -> list[dict[str, Any]] | Non
 
     current_year_entries = []
     prev_w = None
+    wrapped_year = False
+    first_week = entries[0][0] if entries else None
     for w, content in entries:
         if prev_w is not None and w > prev_w + 3:
-            # Jumped to previous year's week numbers (e.g. week 1 -> week 52)
-            break
+            # Allow a single year-boundary wrap (e.g. week 1 -> week 53/52) only when
+            # the document starts in early January and we are searching for late December.
+            if (
+                not wrapped_year
+                and first_week is not None
+                and first_week <= 6
+                and prev_w <= 6
+                and w >= 48
+                and target_week >= 48
+            ):
+                wrapped_year = True
+            else:
+                # Jumped to previous year's week numbers (e.g. week 1 -> week 52)
+                break
         current_year_entries.append((w, content))
         prev_w = w
 
@@ -186,10 +201,20 @@ class MadplanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             hass,
             _LOGGER,
             name=DOMAIN,
+            update_interval=timedelta(minutes=15),
         )
         self.entry_data = entry_data
         self._store = Store(hass, 1, "madplan_meal_history")
         self.persistent_history: dict[str, Any] = {}
+        self._last_doc_hash: str | None = None
+        self._last_doc_date: str | None = None
+        self._last_ai_dagens_ret: str | None = None
+        self._last_doc_fetch_ts: datetime | None = None
+        self._last_doc_changed_ts: datetime | None = None
+        self._last_doc_status: str = "init"
+        self._last_refresh_reason: str = "init"
+        self._force_full_refresh: bool = False
+        self._prefetched_doc_text: str | None = None
         self._unsub_time: Any = None
         self._setup_schedule()
 
@@ -240,6 +265,8 @@ class MadplanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         async def _scheduled_update(*_: Any) -> None:
             _LOGGER.info("Scheduled daily madplan update running at %02d:%02d", hour, minute)
+            self._last_refresh_reason = "scheduled_daily"
+            self._force_full_refresh = True
             await self.async_request_refresh()
 
         self._unsub_time = async_track_time_change(
@@ -251,31 +278,86 @@ class MadplanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         _LOGGER.debug("Scheduled madplan daily update at %02d:%02d:00", hour, minute)
 
-    async def _async_update_data(self) -> dict[str, Any]:
-        """Fetch meal plan from Google Docs and parse with AI."""
+    async def _async_fetch_google_doc_text(self) -> str:
+        """Fetch raw Google Doc plain text without HTTP caching."""
         export_url = normalize_google_doc_url(self.google_doc_url)
         if not export_url:
             raise UpdateFailed("Ingen Google Docs URL konfigureret")
 
         session = async_get_clientsession(self.hass)
         try:
-            async with session.get(export_url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+            async with session.get(
+                export_url,
+                headers={"Cache-Control": "no-cache"},
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as resp:
                 if resp.status != 200:
                     raise UpdateFailed(
                         f"Fejl ved download af Google Doc (HTTP {resp.status})"
                     )
                 doc_text = (await resp.text(encoding="utf-8")).lstrip("\ufeff")
+        except UpdateFailed:
+            raise
         except Exception as err:
             raise UpdateFailed(f"Kunne ikke forbinde til Google Docs: {err}") from err
 
         if not doc_text or not doc_text.strip():
             raise UpdateFailed("Det hentede Google Doc er tomt")
+        return doc_text
+
+    async def async_refresh_google_doc(self, reason: str = "briefing_request") -> bool:
+        """Check Google Docs live; refresh coordinator only if content or date changed."""
+        doc_text = await self._async_fetch_google_doc_text()
+        now = dt_util.now()
+        doc_hash = hashlib.sha256(doc_text.encode("utf-8")).hexdigest()
+        today_iso = now.date().isoformat()
+        self._last_doc_fetch_ts = now
+        self._last_refresh_reason = reason
+
+        if (
+            self.data
+            and self._last_doc_hash == doc_hash
+            and self._last_doc_date == today_iso
+        ):
+            self._last_doc_status = "unchanged"
+            self.data["google_doc_sidst_hentet"] = now.isoformat()
+            self.data["google_doc_status"] = "unchanged"
+            self.data["refresh_reason"] = reason
+            return False
+
+        self._last_doc_status = "updated"
+        self._prefetched_doc_text = doc_text
+        await self.async_refresh()
+        from .briefing import invalidate_briefing_cache
+
+        invalidate_briefing_cache()
+        return True
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        """Fetch meal plan from Google Docs and parse with AI."""
+        if self._prefetched_doc_text is not None:
+            doc_text = self._prefetched_doc_text
+            self._prefetched_doc_text = None
+        else:
+            doc_text = await self._async_fetch_google_doc_text()
+            if self._last_refresh_reason == "init":
+                self._last_refresh_reason = "initial_load"
+            elif self._last_refresh_reason not in ("scheduled_daily", "briefing_request", "briefing_force"):
+                self._last_refresh_reason = "periodic_15m"
 
         # De seneste uger findes øverst i dokumentet. Sættes til 15000 tegn så fremadrettede uger
         # med opskrifter/noter ikke afskærer den aktuelle uges retter.
         text_preview = doc_text[:15000]
 
         now = dt_util.now()
+        doc_hash = hashlib.sha256(doc_text.encode("utf-8")).hexdigest()
+        today_iso = now.date().isoformat()
+        prev_hash = self._last_doc_hash
+        doc_changed = doc_hash != prev_hash
+        same_day = today_iso == self._last_doc_date
+        self._last_doc_fetch_ts = now
+        if doc_changed or self._last_doc_changed_ts is None:
+            self._last_doc_changed_ts = now
         weekday_name = DANISH_WEEKDAYS[now.weekday()]
         date_str = now.strftime("%d/%m")
         iso_year, week_number, iso_weekday = now.isocalendar()
@@ -399,47 +481,66 @@ class MadplanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 dagens_note = today_item.get("note", "")
 
         # Hvis regex ikke fandt dagens ret (eller den er uplanlagt), fallback til AI Task
+        # (spring over AI-kald hvis dokumentet og datoen er uændrede)
         if not dagens_ret or dagens_ret in ["Ikke fundet", "Ikke planlagt"]:
-            prompt = self.ai_prompt
-            prompt = prompt.replace("{madplan_text}", text_preview)
-            prompt = prompt.replace("{weekday}", weekday_name)
-            prompt = prompt.replace("{date}", date_str)
-            prompt = prompt.replace("{week_number}", str(week_number))
-            prompt = prompt.replace("{next_week}", str(next_week))
-            prompt = prompt.replace("{next_next_week}", str(next_next_week))
-            prompt = prompt.replace("{prev_week}", str(prev_week))
-            prompt = prompt.replace("{year}", str(now.year))
-
-            try:
-                ai_res = await self.hass.services.async_call(
-                    "ai_task",
-                    "generate_data",
-                    {
-                        "entity_id": self.ai_entity,
-                        "task_name": "Find dagens aftensmad",
-                        "instructions": prompt,
-                        "structure": {
-                            "dagens_ret": {
-                                "description": "Det rene navn på dagens ret",
-                                "required": True,
-                                "selector": {"text": {"multiline": False}},
-                            }
-                        },
-                    },
-                    blocking=True,
-                    return_response=True,
+            if (
+                not doc_changed
+                and same_day
+                and not self._force_full_refresh
+                and self._last_ai_dagens_ret
+            ):
+                dagens_ret = self._last_ai_dagens_ret
+                _LOGGER.debug(
+                    "Google Doc og dato er uændrede; genbruger seneste AI-svar: %s",
+                    dagens_ret,
                 )
+            else:
+                prompt = self.ai_prompt
+                prompt = prompt.replace("{madplan_text}", text_preview)
+                prompt = prompt.replace("{weekday}", weekday_name)
+                prompt = prompt.replace("{date}", date_str)
+                prompt = prompt.replace("{week_number}", str(week_number))
+                prompt = prompt.replace("{next_week}", str(next_week))
+                prompt = prompt.replace("{next_next_week}", str(next_next_week))
+                prompt = prompt.replace("{prev_week}", str(prev_week))
+                prompt = prompt.replace("{year}", str(now.year))
 
-                if isinstance(ai_res, dict):
-                    data = ai_res.get("data")
-                    if isinstance(data, dict):
-                        dagens_ret = data.get("dagens_ret", "Ikke fundet")
-                    elif isinstance(data, str):
-                        dagens_ret = data
-            except Exception as err:
-                _LOGGER.warning("Fejl ved kald til %s: %s", self.ai_entity, err)
-                if not dagens_ret:
-                    dagens_ret = "Fejl ved AI analyse"
+                try:
+                    ai_res = await self.hass.services.async_call(
+                        "ai_task",
+                        "generate_data",
+                        {
+                            "entity_id": self.ai_entity,
+                            "task_name": "Find dagens aftensmad",
+                            "instructions": prompt,
+                            "structure": {
+                                "dagens_ret": {
+                                    "description": "Det rene navn på dagens ret",
+                                    "required": True,
+                                    "selector": {"text": {"multiline": False}},
+                                }
+                            },
+                        },
+                        blocking=True,
+                        return_response=True,
+                    )
+
+                    if isinstance(ai_res, dict):
+                        data = ai_res.get("data")
+                        if isinstance(data, dict):
+                            dagens_ret = data.get("dagens_ret", "Ikke fundet")
+                        elif isinstance(data, str):
+                            dagens_ret = data
+                    if dagens_ret and dagens_ret not in [
+                        "Ikke fundet",
+                        "Ikke planlagt",
+                        "Fejl ved AI analyse",
+                    ]:
+                        self._last_ai_dagens_ret = str(dagens_ret).strip().strip('"').strip("'")
+                except Exception as err:
+                    _LOGGER.warning("Fejl ved kald til %s: %s", self.ai_entity, err)
+                    if not dagens_ret:
+                        dagens_ret = "Fejl ved AI analyse"
 
         # Rens svar hvis nødvendigt
         if dagens_ret:
@@ -570,6 +671,18 @@ class MadplanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ):
             dagens_reminder = f"Husk at tage kød/frostvarer op af fryseren til {dagens_ret} i dag"
 
+        if doc_changed and prev_hash is not None:
+            from .briefing import invalidate_briefing_cache
+
+            invalidate_briefing_cache()
+            self._last_doc_status = "updated"
+        elif self._last_doc_status != "updated":
+            self._last_doc_status = "unchanged"
+
+        self._last_doc_hash = doc_hash
+        self._last_doc_date = today_iso
+        self._force_full_refresh = False
+
         return {
             "dagens_ret": dagens_ret,
             "dagens_kok": dagens_kok,
@@ -585,6 +698,10 @@ class MadplanCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "ugedag": weekday_name,
             "dato": date_str,
             "sidst_opdateret": now.isoformat(),
+            "google_doc_sidst_hentet": self._last_doc_fetch_ts.isoformat(),
+            "google_doc_aendret_sidst": self._last_doc_changed_ts.isoformat(),
+            "google_doc_status": self._last_doc_status,
+            "refresh_reason": self._last_refresh_reason,
             "google_doc_url": self.google_doc_url,
             "raw_text_preview": text_preview[:8000],
             "persistent_history": persistent_history,
